@@ -24,6 +24,20 @@ describe('reader helpers', () => {
     });
   });
 
+  it('includes shelf_status in keepalive payload when provided', () => {
+    const payload = buildKeepaliveProgressPayload(
+      'book-1',
+      { type: 'epub-cfi', cfi: 'epubcfi(/6/2!/4/2:0)', percentage: 1 },
+      1,
+      'dev-123',
+      1700000000000,
+      'finished',
+    );
+    const item = payload.progress[0];
+    expect(item.shelf_status).toBe('finished');
+    expect(item.device_id).toBe('dev-123');
+  });
+
   it('normalizes colors and builds text-offset ranges', () => {
     expect(themeHighlightColor('green')).toBe('#4ade80');
     expect(themeHighlightColor('#abcdef')).toBe('#abcdef');

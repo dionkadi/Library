@@ -14,8 +14,9 @@ import {
   Undo2,
   Trash2,
 } from 'lucide-react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { apiClient } from '../../api/client';
-import { localDb } from '../../sync/db';
+import { localDb, type LocalUserBook } from '../../sync/db';
 import type { SyncEngine } from '../../sync/engine';
 import { ReadingSessionTracker } from '../../sync/timer';
 import { EpubReaderAdapter } from '../../engine/epubAdapter';
@@ -31,6 +32,7 @@ import type {
 import { SelectionPopover } from './SelectionPopover';
 import { SyncBanner } from './SyncBanner';
 import { THEME_STYLES } from './readerThemes';
+import { flushPendingProgress, shouldShowRemoteSyncBanner } from './readerLifecycle';
 import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
 import { PageFlipOverlay, type PageFlipHandle } from './PageFlipOverlay';
@@ -39,6 +41,19 @@ import { toast } from '../../components/Toast';
 import { v7 as uuidv7 } from 'uuid';
 
 const SETTINGS_STORAGE_KEY = 'lib_reader_settings_v1';
+const FINISH_PROMPT_DISMISS_PREFIX = 'lib_reader_finish_prompt_dismissed:';
+
+function finishPromptDismissKey(bookId: string): string {
+  return `${FINISH_PROMPT_DISMISS_PREFIX}${bookId}`;
+}
+
+function isFinishPromptDismissed(bookId: string): boolean {
+  try {
+    return sessionStorage.getItem(finishPromptDismissKey(bookId)) === '1';
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_SETTINGS: ReaderSettings = {
   flow: 'paginated',
@@ -91,9 +106,14 @@ export function ReaderPage({
   const engineRef = useRef<ReaderEngine | null>(null);
   const trackerRef = useRef<ReadingSessionTracker | null>(null);
   const progressTimerRef = useRef<number | null>(null);
+  const progressDirtyRef = useRef(false);
   const latestAnchorRef = useRef<Anchor | null>(null);
   const latestPercentRef = useRef(0);
   const deviceIdRef = useRef<string>('');
+  const dismissedRemoteNoticeRef = useRef<string | null>(null);
+  const syncNoticeKeyRef = useRef<string | null>(null);
+  const localShelfStatusRef = useRef<LocalUserBook['shelf_status'] | null>(null);
+  const markingFinishedRef = useRef(false);
   const annotationsRef = useRef<LocalBookNote[]>([]);
   const settingsRef = useRef<ReaderSettings>(loadReaderSettings());
   const selectionRef = useRef<ReaderSelectionEvent | null>(null);
@@ -129,11 +149,32 @@ export function ReaderPage({
   const [selection, setSelection] = useState<ReaderSelectionEvent | null>(null);
   const [syncNotice, setSyncNotice] = useState<{ message: string; anchor: Anchor } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [readerReady, setReaderReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [localShelfStatus, setLocalShelfStatus] = useState<LocalUserBook['shelf_status'] | null>(null);
+  const [finishPromptDismissed, setFinishPromptDismissed] = useState<boolean>(() =>
+    bookId ? isFinishPromptDismissed(bookId) : false,
+  );
+  const [markingFinished, setMarkingFinished] = useState(false);
+
+  const liveBook = useLiveQuery(
+    () => (bookId ? localDb.userBooks.get(bookId) : undefined),
+    [bookId],
+  );
 
   useEffect(() => {
     selectionRef.current = selection;
   }, [selection]);
+
+  useEffect(() => {
+    setFinishPromptDismissed(bookId ? isFinishPromptDismissed(bookId) : false);
+  }, [bookId]);
+
+  useEffect(() => {
+    if (liveBook?.shelf_status) {
+      localShelfStatusRef.current = liveBook.shelf_status;
+    }
+  }, [liveBook]);
 
   // Sync browser status bar theme-color with active reader theme on mobile Safari / Chrome
   useEffect(() => {
@@ -161,6 +202,9 @@ export function ReaderPage({
   }, []);
 
   const triggerPageTurn = useCallback((dir: 1 | -1, opts?: { instant?: boolean }) => {
+    setSelection(null);
+    selectionRef.current = null;
+    engineRef.current?.clearSelection?.();
     const cur = settingsRef.current;
     const anim = cur.pageAnimation ?? 'flip';
     const isPaginated = cur.flow === 'paginated' || bookFormatRef.current === 'pdf';
@@ -265,6 +309,7 @@ export function ReaderPage({
 
   useEffect(() => {
     let cancelled = false;
+    setReaderReady(false);
     async function boot() {
       if (!bookId || !mountRef.current) return;
       setLoading(true);
@@ -277,6 +322,10 @@ export function ReaderPage({
         setBookTitle(userBook.custom_title || userBook.title);
         setBookFormat(format);
         setProgressPct(userBook.progress_percent);
+        setLocalShelfStatus(userBook.shelf_status);
+        localShelfStatusRef.current = userBook.shelf_status;
+        latestAnchorRef.current = null;
+        latestPercentRef.current = userBook.progress_percent;
 
         const source = await loadBookSource(bookId, format);
         if (cancelled || !mountRef.current) return;
@@ -314,18 +363,31 @@ export function ReaderPage({
           if (meta?.chapterHref !== undefined) setChapterHref(meta.chapterHref);
           if (typeof meta?.columnCount === 'number') setColumnCount(meta.columnCount);
           tracker.recordActivity(percentage);
+          progressDirtyRef.current = true;
 
           if (progressTimerRef.current !== null) {
             window.clearTimeout(progressTimerRef.current);
           }
           progressTimerRef.current = window.setTimeout(() => {
-            if (!bookId) return;
-            void syncEngine.enqueueProgress({
-              book_id: bookId,
-              progress_anchor_json: JSON.stringify(anchor),
-              progress_percent: percentage,
-              last_read_at: Date.now(),
-            });
+            progressTimerRef.current = null;
+            if (!bookId) {
+              progressDirtyRef.current = false;
+              return;
+            }
+            void syncEngine
+              .enqueueProgress({
+                book_id: bookId,
+                shelf_status: localShelfStatusRef.current ?? 'reading',
+                progress_anchor_json: JSON.stringify(anchor),
+                progress_percent: percentage,
+                last_read_at: Date.now(),
+              })
+              .then(() => {
+                progressDirtyRef.current = false;
+              })
+              .catch((err) => {
+                console.error('[reader] failed to enqueue progress', err);
+              });
           }, 4000);
         });
 
@@ -364,6 +426,9 @@ export function ReaderPage({
             }
             if (dir !== 0) {
               setSettingsOpen(false);
+              setSelection(null);
+              selectionRef.current = null;
+              adapter.clearSelection?.();
               if (dir === 1) void adapter.next();
               else void adapter.prev();
             }
@@ -385,7 +450,7 @@ export function ReaderPage({
             initialAnchor = null;
           }
         }
-
+        latestAnchorRef.current = initialAnchor;
         // Both adapters position to initialAnchor during open()
         await adapter.open(source, initialAnchor);
         adapter.applySettings(settingsRef.current);
@@ -418,14 +483,7 @@ export function ReaderPage({
         adapter.renderAnnotations(localAnnotations);
 
         setLoading(false);
-
-        const all = await localDb.userBooks.get(bookId);
-        if (all?.last_device_id && all.last_device_id !== deviceId && all.progress_percent > 0) {
-          setSyncNotice({
-            message: `另一台设备已读到 ${Math.round(all.progress_percent * 100)}%`,
-            anchor: initialAnchor ?? { type: 'epub-cfi', cfi: '', percentage: all.progress_percent },
-          });
-        }
+        setReaderReady(true);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : '加载阅读器失败');
@@ -451,6 +509,8 @@ export function ReaderPage({
           anchor,
           latestPercentRef.current,
           deviceId,
+          Date.now(),
+          localShelfStatusRef.current ?? 'reading',
         );
         try {
           void fetch('/api/sync/push', {
@@ -480,12 +540,70 @@ export function ReaderPage({
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
-      if (progressTimerRef.current !== null) window.clearTimeout(progressTimerRef.current);
+      if (progressTimerRef.current !== null) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+      const pendingAnchor = latestAnchorRef.current;
+      if (progressDirtyRef.current && pendingAnchor && bookId) {
+        progressDirtyRef.current = false;
+        void flushPendingProgress(
+          bookId,
+          pendingAnchor,
+          latestPercentRef.current,
+          true,
+          syncEngine,
+          runSync,
+          localShelfStatusRef.current ?? undefined,
+        );
+      }
       trackerRef.current?.flush(latestPercentRef.current);
       engineRef.current?.destroy();
       engineRef.current = null;
     };
   }, [bookId, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown]);
+
+  // Observe remote-device progress pulled into IndexedDB while reading, and only
+  // show the banner if the other device's position differs from our own.
+  useEffect(() => {
+    if (!bookId || !liveBook || liveBook.deleted_at || !readerReady) return;
+    const remoteDeviceId = liveBook.last_device_id;
+    const localDeviceId = deviceIdRef.current;
+    if (!localDeviceId) return;
+    if (!remoteDeviceId) {
+      setSyncNotice(null);
+      syncNoticeKeyRef.current = null;
+      return;
+    }
+    const remotePercent = liveBook.progress_percent;
+    if (
+      !shouldShowRemoteSyncBanner(
+        latestPercentRef.current,
+        remotePercent,
+        localDeviceId,
+        remoteDeviceId,
+      )
+    ) {
+      setSyncNotice(null);
+      syncNoticeKeyRef.current = null;
+      return;
+    }
+    const noticeKey = `${bookId}:${remoteDeviceId}:${remotePercent.toFixed(4)}`;
+    if (dismissedRemoteNoticeRef.current === noticeKey) return;
+    let anchor: Anchor = { type: 'epub-cfi', cfi: '', percentage: remotePercent };
+    if (liveBook.progress_anchor_json) {
+      try {
+        anchor = JSON.parse(liveBook.progress_anchor_json) as Anchor;
+      } catch {
+        // keep fallback anchor
+      }
+    }
+    syncNoticeKeyRef.current = noticeKey;
+    setSyncNotice({
+      message: `另一台设备已读到 ${Math.round(remotePercent * 100)}%`,
+      anchor,
+    });
+  }, [bookId, liveBook, readerReady]);
 
   async function handleHighlight(color: string, noteMarkdown = '') {
     if (!bookId || !selection) return;
@@ -551,6 +669,47 @@ export function ReaderPage({
     void runSync();
   }
 
+  function dismissFinishPrompt() {
+    setFinishPromptDismissed(true);
+    if (!bookId) return;
+    try {
+      sessionStorage.setItem(finishPromptDismissKey(bookId), '1');
+    } catch {
+      // ignore sessionStorage failures (private browsing)
+    }
+  }
+
+  async function handleMarkFinished() {
+    if (!bookId || markingFinishedRef.current) return;
+    markingFinishedRef.current = true;
+    setMarkingFinished(true);
+    const previousShelfStatus = localShelfStatusRef.current;
+    localShelfStatusRef.current = 'finished';
+    try {
+      await apiClient.request(`/api/books/${bookId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ shelf_status: 'finished' }),
+      });
+      setLocalShelfStatus('finished');
+      const outboxId = `progress:${bookId}`;
+      const pendingProgress = await localDb.outbox.get(outboxId);
+      if (pendingProgress) {
+        await localDb.outbox.update(outboxId, {
+          payload: { ...pendingProgress.payload, shelf_status: 'finished' },
+        });
+      }
+      await localDb.userBooks.update(bookId, { shelf_status: 'finished' });
+      toast('已标记为读完', 'success');
+      void runSync();
+    } catch (err) {
+      localShelfStatusRef.current = previousShelfStatus;
+      toast(err instanceof Error ? err.message : '标记已读失败', 'error');
+    } finally {
+      markingFinishedRef.current = false;
+      setMarkingFinished(false);
+    }
+  }
+
   async function handleDeleteNote(note: LocalBookNote) {
     if (!bookId) return;
     const now = Date.now();
@@ -609,6 +768,14 @@ export function ReaderPage({
     !loading &&
     !error;
   const isTouchDevice = isCoarsePointerDevice();
+  const shelfStatus = liveBook?.shelf_status ?? localShelfStatus;
+  const showFinishPrompt =
+    !loading &&
+    !error &&
+    progressPct >= 0.98 &&
+    shelfStatus !== null &&
+    shelfStatus !== 'finished' &&
+    !finishPromptDismissed;
 
   const settingsPanelBody = (
     <>
@@ -1511,6 +1678,40 @@ export function ReaderPage({
         )
       )}
 
+      {/* Finished-Book Completion Prompt */}
+      {showFinishPrompt && (
+        <div
+          data-testid="reader-finish-banner"
+          className="toast-pill fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border py-2 pl-3.5 pr-2 text-xs shadow-xl backdrop-blur-md"
+          style={{
+            bottom: syncNotice ? '7.25rem' : '4rem',
+            backgroundColor: theme.panelBg,
+            color: theme.text,
+            borderColor: theme.panelBorder,
+          }}
+        >
+          <span className="whitespace-nowrap font-medium">已读完本书，标记为已读？</span>
+          <button
+            type="button"
+            onClick={() => void handleMarkFinished()}
+            disabled={markingFinished}
+            className="pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-60"
+            style={{ backgroundColor: theme.isDark ? '#B85A36' : '#A64B2A' }}
+          >
+            {markingFinished ? '标记中…' : '标记已读'}
+          </button>
+          <button
+            type="button"
+            onClick={dismissFinishPrompt}
+            aria-label="忽略已读完提示"
+            className="pressable rounded-full p-1 opacity-70 hover:opacity-100"
+            style={{ color: theme.muted }}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Cross-Device Progress Banner */}
       {syncNotice && (
         <SyncBanner
@@ -1518,9 +1719,15 @@ export function ReaderPage({
           onJump={() => {
             rememberReturnSpot();
             void engineRef.current?.goTo(syncNotice.anchor);
+            dismissedRemoteNoticeRef.current = syncNoticeKeyRef.current;
+            syncNoticeKeyRef.current = null;
             setSyncNotice(null);
           }}
-          onDismiss={() => setSyncNotice(null)}
+          onDismiss={() => {
+            dismissedRemoteNoticeRef.current = syncNoticeKeyRef.current;
+            syncNoticeKeyRef.current = null;
+            setSyncNotice(null);
+          }}
         />
       )}
     </div>
