@@ -1,0 +1,96 @@
+import Dexie, { type Table } from 'dexie';
+
+export interface LocalUserBook {
+  id: string;
+  book_id: string;
+  title: string;
+  custom_title: string | null;
+  authors_json: string;
+  format: 'epub' | 'pdf';
+  parse_status: 'uploading' | 'pending' | 'ready' | 'failed';
+  cover_key: string | null;
+  page_count: number | null;
+  shelf_status: 'unread' | 'reading' | 'finished' | 'archived';
+  progress_anchor_json: string | null;
+  progress_percent: number;
+  total_read_seconds: number;
+  last_device_id: string | null;
+  last_read_at: number | null;
+  sync_version: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export interface LocalAnnotation {
+  id: string;
+  book_id: string;
+  anchor_type: 'epub-cfi' | 'pdf-rect';
+  anchor_json: string;
+  quote_text: string;
+  context_prefix: string;
+  context_suffix: string;
+  note_markdown: string;
+  color: string;
+  tags_json: string;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export interface LocalShelf {
+  id: string;
+  name: string;
+  sort_order: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export interface LocalReadingSession {
+  id: string;
+  book_id: string;
+  device_id: string;
+  started_at: number;
+  ended_at: number;
+  duration_seconds: number;
+  start_percent: number;
+  end_percent: number;
+}
+
+export interface OutboxEntry {
+  id: string;
+  kind: 'progress' | 'annotation' | 'shelf' | 'reading_session';
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CachedFileMeta {
+  bookId: string;
+  format: 'epub' | 'pdf';
+  sizeBytes: number;
+  pinned: boolean;
+  lastAccessedAt: number;
+}
+
+class LibraryDatabase extends Dexie {
+  userBooks!: Table<LocalUserBook, string>;
+  annotations!: Table<LocalAnnotation, string>;
+  shelves!: Table<LocalShelf, string>;
+  readingSessions!: Table<LocalReadingSession, string>;
+  outbox!: Table<OutboxEntry, string>;
+  syncMeta!: Table<{ key: string; value: string }, string>;
+  cachedFiles!: Table<CachedFileMeta, string>;
+
+  constructor() {
+    super('PersonalLibraryDB');
+    this.version(1).stores({
+      userBooks: 'book_id, shelf_status, last_read_at, deleted_at',
+      annotations: 'id, book_id, updated_at, deleted_at',
+      shelves: 'id, sort_order, deleted_at',
+      readingSessions: 'id, book_id, started_at',
+      outbox: 'id, kind, createdAt',
+      syncMeta: 'key',
+      cachedFiles: 'bookId, lastAccessedAt, pinned',
+    });
+  }
+}
+
+export const localDb = new LibraryDatabase();
