@@ -68,7 +68,7 @@ export function HoldActionButton({
         }
       }}
       title="长按确认"
-      className={`hold-confirm-btn pressable relative inline-flex select-none items-center justify-center overflow-hidden rounded-lg border border-rose-200/80 bg-rose-50/60 px-2.5 py-1 text-xs font-medium text-rose-700 ${className}`}
+      className={`hold-confirm-btn pressable relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden whitespace-nowrap rounded-lg border border-rose-200/80 bg-rose-50/60 px-2.5 py-1 text-xs font-medium text-rose-700 ${className}`}
     >
       <span
         aria-hidden="true"

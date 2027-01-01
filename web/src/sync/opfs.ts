@@ -1,10 +1,20 @@
 import { localDb } from './db';
 
-const DEFAULT_QUOTA_BYTES = 500 * 1024 * 1024;
-const CACHE_API_NAME = 'personal-library-books-v1';
+export const DEFAULT_QUOTA_BYTES = 500 * 1024 * 1024;
+export const CACHE_API_NAME = 'personal-library-books-v1';
+export const OPFS_BOOKS_DIR = 'books';
 
-function cacheKeyUrl(bookId: string, format: 'epub' | 'pdf'): string {
+export function cacheKeyUrl(bookId: string, format: 'epub' | 'pdf'): string {
   return `https://local-book-cache.internal/${encodeURIComponent(bookId)}.${format}`;
+}
+
+function isNotFoundError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: string }).name === 'NotFoundError'
+  );
 }
 
 export class OpfsBookCache {
@@ -25,7 +35,7 @@ export class OpfsBookCache {
     try {
       if (!navigator.storage?.getDirectory) return null;
       const root = await navigator.storage.getDirectory();
-      return await root.getDirectoryHandle('books', { create: true });
+      return await root.getDirectoryHandle(OPFS_BOOKS_DIR, { create: true });
     } catch {
       return null;
     }
@@ -115,6 +125,61 @@ export class OpfsBookCache {
     await localDb.cachedFiles.update(bookId, { pinned });
   }
 
+  /**
+   * Remove a single cached book from OPFS and the Cache API fallback, then
+   * delete its Dexie metadata only after storage deletion succeeded.
+   */
+  async remove(bookId: string, format: 'epub' | 'pdf'): Promise<void> {
+    let storageError: unknown = null;
+
+    if (navigator.storage?.getDirectory) {
+      try {
+        const root = await navigator.storage.getDirectory();
+        try {
+          const dir = await root.getDirectoryHandle(OPFS_BOOKS_DIR);
+          await dir.removeEntry(`${bookId}.${format}`);
+        } catch (err) {
+          // Missing directory/file means the OPFS copy is already gone.
+          if (!isNotFoundError(err)) storageError = err;
+        }
+      } catch (err) {
+        storageError = storageError ?? err;
+      }
+    }
+
+    if (typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(CACHE_API_NAME);
+        await cache.delete(cacheKeyUrl(bookId, format));
+      } catch (err) {
+        storageError = storageError ?? err;
+      }
+    }
+
+    if (storageError) throw storageError;
+    await localDb.cachedFiles.delete(bookId);
+  }
+
+  /** Wipe every book file from OPFS and the Cache API fallback (best effort). */
+  async clearAll(): Promise<void> {
+    try {
+      if (navigator.storage?.getDirectory) {
+        const root = await navigator.storage.getDirectory();
+        await root.removeEntry(OPFS_BOOKS_DIR, { recursive: true }).catch(() => {});
+      }
+    } catch {
+      // OPFS unavailable; nothing to remove
+    }
+
+    try {
+      if (typeof caches !== 'undefined') {
+        await caches.delete(CACHE_API_NAME).catch(() => {});
+      }
+    } catch {
+      // Cache API unavailable; nothing to remove
+    }
+  }
+
   async evictIfNeeded(): Promise<void> {
     const all = await localDb.cachedFiles.orderBy('lastAccessedAt').toArray();
     let total = all.reduce((sum, item) => sum + item.sizeBytes, 0);
@@ -138,3 +203,12 @@ export class OpfsBookCache {
 }
 
 export const opfsCache = new OpfsBookCache();
+
+/**
+ * Full offline cache wipe used on logout / account switch:
+ * clears OPFS books, Cache API entries, and Dexie cachedFiles metadata.
+ */
+export async function clearOfflineCache(): Promise<void> {
+  await opfsCache.clearAll();
+  await localDb.cachedFiles.clear();
+}

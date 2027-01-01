@@ -24,6 +24,7 @@ export interface SyncTransport {
 export class SyncEngine {
   private inFlight: Promise<{ updatedBooks: LocalUserBook[] }> | null = null;
   private epoch = 0;
+  private deviceIdPromise: Promise<string> | null = null;
 
   constructor(private readonly transport: SyncTransport) {}
 
@@ -40,9 +41,19 @@ export class SyncEngine {
   async getOrCreateDeviceId(): Promise<string> {
     const existing = await localDb.syncMeta.get('device_id');
     if (existing) return existing.value;
-    const id = uuidv7();
-    await localDb.syncMeta.put({ key: 'device_id', value: id });
-    return id;
+
+    if (!this.deviceIdPromise) {
+      this.deviceIdPromise = (async () => {
+        const again = await localDb.syncMeta.get('device_id');
+        if (again) return again.value;
+        const id = uuidv7();
+        await localDb.syncMeta.put({ key: 'device_id', value: id });
+        return id;
+      })().finally(() => {
+        this.deviceIdPromise = null;
+      });
+    }
+    return this.deviceIdPromise;
   }
 
   async enqueueProgress(input: {

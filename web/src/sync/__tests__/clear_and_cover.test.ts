@@ -3,6 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearUserData, localDb } from '../db';
 import { SyncEngine } from '../engine';
 import {
+  CACHE_API_NAME,
+  OPFS_BOOKS_DIR,
+  clearOfflineCache,
+  opfsCache,
+} from '../opfs';
+import {
   clearCoverUrlCache,
   coverCacheKey,
   coverEndpoint,
@@ -63,6 +69,13 @@ describe('logout user-data isolation', () => {
       end_percent: 0.1,
     });
     await localDb.outbox.put({ id: 'progress:b1', kind: 'progress', payload: {}, createdAt: 1 });
+    await localDb.cachedFiles.put({
+      bookId: 'b1',
+      format: 'epub',
+      sizeBytes: 1024,
+      pinned: true,
+      lastAccessedAt: 1,
+    });
     await localDb.syncMeta.put({ key: 'device_id', value: 'dev-1' });
     await localDb.syncMeta.put({ key: 'cursor', value: '42' });
 
@@ -73,8 +86,74 @@ describe('logout user-data isolation', () => {
     expect(await localDb.shelves.count()).toBe(0);
     expect(await localDb.readingSessions.count()).toBe(0);
     expect(await localDb.outbox.count()).toBe(0);
+    expect(await localDb.cachedFiles.count()).toBe(0);
     expect(await localDb.syncMeta.get('cursor')).toBeUndefined();
     expect((await localDb.syncMeta.get('device_id'))?.value).toBe('dev-1');
+  });
+
+  it('clearOfflineCache wipes OPFS books, Cache API cache, and cachedFiles rows', async () => {
+    await localDb.cachedFiles.put({
+      bookId: 'b1',
+      format: 'epub',
+      sizeBytes: 2048,
+      pinned: true,
+      lastAccessedAt: 1,
+    });
+    const removeEntry = vi.fn().mockResolvedValue(undefined);
+    const getDirectory = vi.fn().mockResolvedValue({ removeEntry });
+    const storageDesc = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: { getDirectory },
+    });
+    const cachesDelete = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal('caches', { delete: cachesDelete });
+
+    try {
+      await clearOfflineCache();
+    } finally {
+      if (storageDesc) {
+        Object.defineProperty(navigator, 'storage', storageDesc);
+      } else {
+        delete (navigator as unknown as { storage?: unknown }).storage;
+      }
+      vi.unstubAllGlobals();
+    }
+
+    expect(getDirectory).toHaveBeenCalledTimes(1);
+    expect(removeEntry).toHaveBeenCalledWith(OPFS_BOOKS_DIR, { recursive: true });
+    expect(cachesDelete).toHaveBeenCalledWith(CACHE_API_NAME);
+    expect(await localDb.cachedFiles.count()).toBe(0);
+  });
+
+  it('opfsCache.remove keeps cachedFiles metadata when storage deletion fails', async () => {
+    await localDb.cachedFiles.put({
+      bookId: 'b-keep',
+      format: 'epub',
+      sizeBytes: 1024,
+      pinned: false,
+      lastAccessedAt: 1,
+    });
+    vi.stubGlobal('caches', {
+      open: vi.fn().mockRejectedValue(new Error('storage blocked')),
+    });
+    try {
+      await expect(opfsCache.remove('b-keep', 'epub')).rejects.toThrow('storage blocked');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(await localDb.cachedFiles.get('b-keep')).toBeDefined();
+  });
+
+  it('getOrCreateDeviceId is single-flight for concurrent first calls', async () => {
+    await localDb.syncMeta.delete('device_id');
+    const engine = new SyncEngine({ push: vi.fn(), pull: vi.fn() });
+    const [a, b] = await Promise.all([
+      engine.getOrCreateDeviceId(),
+      engine.getOrCreateDeviceId(),
+    ]);
+    expect(a).toBe(b);
+    expect((await localDb.syncMeta.get('device_id'))?.value).toBe(a);
   });
 
   it('discards an in-flight sync pull once invalidated on logout', async () => {

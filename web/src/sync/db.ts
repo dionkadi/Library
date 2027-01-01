@@ -110,6 +110,7 @@ export async function clearUserData(): Promise<void> {
       localDb.readingSessions,
       localDb.outbox,
       localDb.syncMeta,
+      localDb.cachedFiles,
     ],
     async () => {
       await localDb.userBooks.clear();
@@ -118,6 +119,7 @@ export async function clearUserData(): Promise<void> {
       await localDb.readingSessions.clear();
       await localDb.outbox.clear();
       await localDb.syncMeta.delete('cursor');
+      await localDb.cachedFiles.clear();
     },
   );
 }

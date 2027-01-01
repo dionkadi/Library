@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { BookOpen, KeyRound, Mail, User, Lock, Sparkles, AlertCircle, Loader2 } from 'lucide-react';
 import { apiClient, type AuthSession } from '../../api/client';
 import { syncEngine } from '../../sync/instance';
+import { formatDeviceName } from '../../utils/deviceLabel';
 
 type Tab = 'login' | 'bootstrap' | 'register';
 
@@ -24,7 +25,7 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
 
   async function getDeviceMeta(): Promise<{ device_id: string; device_name: string }> {
     const device_id = await syncEngine.getOrCreateDeviceId();
-    return { device_id, device_name: navigator.userAgent.slice(0, 64) || 'Browser' };
+    return { device_id, device_name: formatDeviceName(navigator.userAgent) };
   }
 
   async function loginByIdentifier(ident: string) {

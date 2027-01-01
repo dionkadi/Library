@@ -14,6 +14,7 @@ import {
   NotebookPen,
   BarChart3,
   Shield,
+  Settings,
   LogOut,
   RefreshCw,
 } from 'lucide-react';
@@ -22,16 +23,19 @@ import { BookshelfPage } from './features/shelf/BookshelfPage';
 import { NotesPage } from './features/notes/NotesPage';
 import { StatsPage } from './features/stats/StatsPage';
 import { AdminPage } from './features/admin/AdminPage';
+import { SettingsPage } from './features/settings/SettingsPage';
 import { ReaderPage } from './features/reader/ReaderPage';
 import { apiClient } from './api/client';
 import { syncEngine } from './sync/instance';
 import { clearUserData, localDb } from './sync/db';
+import { clearOfflineCache } from './sync/opfs';
 import { clearCoverUrlCache } from './features/shelf/coverCache';
 import { Toaster, toast } from './components/Toast';
 
 interface SessionUser {
   id: string;
   username: string;
+  email: string;
   role: string;
 }
 
@@ -73,17 +77,35 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
     };
   }, [runSync]);
 
+  async function performLocalLogoutCleanup() {
+    apiClient.setAccessToken(null);
+    syncEngine.invalidate();
+    await clearUserData();
+    await clearOfflineCache();
+    clearCoverUrlCache();
+  }
+
   async function logout() {
     try {
       await apiClient.request('/api/auth/logout', { method: 'POST' });
     } catch {
       // best-effort logout
     }
-    apiClient.setAccessToken(null);
-    syncEngine.invalidate();
-    await clearUserData();
-    clearCoverUrlCache();
+    await performLocalLogoutCleanup();
     toast('已安全退出当前账号');
+    onLogout();
+  }
+
+  async function handleCurrentSessionRevoked() {
+    // The revoked session's refresh cookie is already invalid server-side; still
+    // clear it best-effort, then run the full local logout cleanup.
+    try {
+      await apiClient.request('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // best-effort cookie cleanup
+    }
+    await performLocalLogoutCleanup();
+    toast('当前设备会话已吊销，请重新登录');
     onLogout();
   }
 
@@ -95,6 +117,7 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
     { to: '/', label: '书架', icon: Library },
     { to: '/notes', label: '笔记', icon: NotebookPen },
     { to: '/stats', label: '统计', icon: BarChart3 },
+    { to: '/settings', label: '设置', icon: Settings },
     ...(user.role === 'admin' ? [{ to: '/admin', label: '管理', icon: Shield }] : []),
   ];
 
@@ -179,7 +202,22 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
           <Route path="/" element={<BookshelfPage onSync={() => void runSync()} />} />
           <Route path="/notes" element={<NotesPage />} />
           <Route path="/stats" element={<StatsPage />} />
-          <Route path="/admin" element={user.role === 'admin' ? <AdminPage /> : <Navigate to="/" replace />} />
+          <Route
+            path="/settings"
+            element={
+              <SettingsPage user={user} onCurrentSessionRevoked={handleCurrentSessionRevoked} />
+            }
+          />
+          <Route
+            path="/admin"
+            element={
+              user.role === 'admin' ? (
+                <AdminPage onCurrentSessionRevoked={handleCurrentSessionRevoked} />
+              ) : (
+                <Navigate to="/" replace />
+              )
+            }
+          />
           <Route path="/read/:bookId" element={<ReaderPage syncEngine={syncEngine} runSync={runSync} />} />
         </Routes>
       </main>
@@ -226,6 +264,7 @@ export function App() {
           setUser({
             id: session.user.id,
             username: session.user.username,
+            email: session.user.email,
             role: session.user.role,
           });
         }
@@ -261,7 +300,11 @@ export function App() {
             user ? (
               <Navigate to="/" replace />
             ) : (
-              <AuthPage onAuthenticated={(u) => setUser({ id: u.id, username: u.username, role: u.role })} />
+              <AuthPage
+                onAuthenticated={(u) =>
+                  setUser({ id: u.id, username: u.username, email: u.email, role: u.role })
+                }
+              />
             )
           }
         />
