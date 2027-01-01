@@ -9,6 +9,8 @@ export interface ReaderSettings {
   lineHeight: number;
   fontFamily?: 'serif' | 'sans' | 'publisher';
   pageWidth?: 'narrow' | 'medium' | 'wide';
+  columns?: 'auto' | 1 | 2;
+  pageAnimation?: 'slide' | 'fade' | 'none';
 }
 
 export interface TocEntry {
@@ -23,6 +25,7 @@ export interface RelocateMeta {
   chapterHref?: string;
   page?: number;
   pageCount?: number;
+  columnCount?: number;
 }
 
 export interface ReaderSelectionEvent {

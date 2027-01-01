@@ -44,6 +44,10 @@ function flattenToc(items: FoliateTocItem[] | undefined, depth = 0, out: TocEntr
   return out;
 }
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
 export class EpubReaderAdapter implements ReaderEngine {
   private view: View | null = null;
   private toc: TocEntry[] = [];
@@ -55,6 +59,8 @@ export class EpubReaderAdapter implements ReaderEngine {
   private currentDocs = new Map<number, Document>();
   private attachedDocs = new Map<Document, () => void>();
   private settings: ReaderSettings | null = null;
+  private lastTurnDirection: 1 | -1 | 0 = 0;
+  private activePageAnim: Animation | null = null;
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
   private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
@@ -65,12 +71,14 @@ export class EpubReaderAdapter implements ReaderEngine {
     const view = document.createElement('foliate-view') as View;
     view.style.width = '100%';
     view.style.height = '100%';
+    view.style.display = 'block';
     this.mountTo.replaceChildren(view);
     this.view = view;
 
     view.addEventListener('load', (ev: Event) => {
       const detail = (ev as CustomEvent<{ doc: Document; index: number }>).detail;
       if (!detail) return;
+      const changedSection = detail.index !== this.currentSectionIndex;
       this.currentSectionIndex = detail.index;
       this.currentDocs.set(detail.index, detail.doc);
       this.attachDocListeners(detail.doc);
@@ -85,7 +93,17 @@ export class EpubReaderAdapter implements ReaderEngine {
         // best-effort script stripping
       }
 
-      // Redraw overlays for annotations now that this document is loaded
+      // Smooth cross-chapter transition (paginator animates intra-chapter slides,
+      // while chapter swaps replace the iframe so a gentle WAAPI glide keeps motion cohesive)
+      if (changedSection && this.lastTurnDirection !== 0) {
+        this.playPageTransition(this.lastTurnDirection);
+        this.lastTurnDirection = 0;
+      }
+
+      // Re-apply theme styles & overlays now that this document is loaded
+      if (this.settings) {
+        this.applySettings(this.settings);
+      }
       window.setTimeout(() => {
         this.applyAnnotationsToIndex(detail.index);
       }, 0);
@@ -99,9 +117,11 @@ export class EpubReaderAdapter implements ReaderEngine {
       }
       if (!this.relocateCb) return;
       const fraction = detail.fraction ?? 0;
+      const rendererAny = view.renderer as unknown as { columnCount?: number } | undefined;
       const meta: RelocateMeta = {
         chapterLabel: detail.tocItem?.label?.trim() || undefined,
         chapterHref: detail.tocItem?.href || undefined,
+        columnCount: rendererAny?.columnCount,
       };
       this.relocateCb(
         { type: 'epub-cfi', cfi: detail.cfi ?? '', percentage: fraction },
@@ -163,11 +183,13 @@ export class EpubReaderAdapter implements ReaderEngine {
 
   async goToHref(href: string): Promise<void> {
     if (!this.view || !href) return;
+    this.lastTurnDirection = 0;
     await this.view.goTo(href);
   }
 
   async goToFraction(fraction: number): Promise<void> {
     if (!this.view) return;
+    this.lastTurnDirection = 0;
     await this.view.goToFraction(Math.max(0, Math.min(1, fraction)));
   }
 
@@ -181,9 +203,40 @@ export class EpubReaderAdapter implements ReaderEngine {
     }
   }
 
+  private playPageTransition(dir: 1 | -1) {
+    const mode = this.settings?.pageAnimation ?? 'slide';
+    if (mode === 'none' || prefersReducedMotion()) return;
+    if (!this.mountTo || typeof this.mountTo.animate !== 'function') return;
+
+    this.activePageAnim?.cancel();
+    if (mode === 'fade') {
+      this.activePageAnim = this.mountTo.animate(
+        [
+          { opacity: 0.45, transform: `translateX(${dir * 10}px)` },
+          { opacity: 1, transform: 'translateX(0)' },
+        ],
+        {
+          duration: 190,
+          easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+        },
+      );
+    } else {
+      this.activePageAnim = this.mountTo.animate(
+        [
+          { opacity: 0.65, transform: `translateX(${dir * 22}px)` },
+          { opacity: 1, transform: 'translateX(0)' },
+        ],
+        {
+          duration: 240,
+          easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+        },
+      );
+    }
+  }
+
   private attachDocListeners(doc: Document) {
     if (this.attachedDocs.has(doc)) return;
-    let pointerDownPos: { x: number; y: number; time: number } | null = null;
+    let pointerDownPos: { x: number; y: number } | null = null;
 
     const handleSelection = () => {
       window.setTimeout(() => this.emitSelection(doc), 0);
@@ -191,16 +244,14 @@ export class EpubReaderAdapter implements ReaderEngine {
 
     const handlePointerDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
-      pointerDownPos = { x: e.clientX, y: e.clientY, time: Date.now() };
+      pointerDownPos = { x: e.clientX, y: e.clientY };
     };
 
     const handleClick = (e: MouseEvent) => {
       if (!this.tapCb) return;
-      // Do not hijack link clicks or interactive elements inside EPUBs
       const target = e.target as Element | null;
       if (target?.closest('a, button, input, summary, details, video, audio')) return;
 
-      // Ignore drags / text selection completions
       const sel = doc.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
       if (pointerDownPos) {
@@ -213,7 +264,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       const viewportX = e.clientX + (frameRect?.left ?? 0);
       const ratio = window.innerWidth > 0 ? viewportX / window.innerWidth : 0.5;
       const zone: 'left' | 'center' | 'right' =
-        ratio < 0.24 ? 'left' : ratio > 0.76 ? 'right' : 'center';
+        ratio < 0.22 ? 'left' : ratio > 0.78 ? 'right' : 'center';
       this.tapCb(zone);
     };
 
@@ -283,6 +334,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
   async goTo(anchor: Anchor): Promise<void> {
     if (anchor.type !== 'epub-cfi' || !this.view) return;
+    this.lastTurnDirection = 0;
     if (anchor.cfi) {
       try {
         const resolved = this.view.resolveCFI(anchor.cfi);
@@ -298,11 +350,23 @@ export class EpubReaderAdapter implements ReaderEngine {
   }
 
   async next(): Promise<void> {
-    await this.view?.next();
+    if (!this.view) return;
+    const mode = this.settings?.pageAnimation ?? 'slide';
+    this.lastTurnDirection = 1;
+    await this.view.next();
+    if (mode === 'fade') {
+      this.playPageTransition(1);
+    }
   }
 
   async prev(): Promise<void> {
-    await this.view?.prev();
+    if (!this.view) return;
+    const mode = this.settings?.pageAnimation ?? 'slide';
+    this.lastTurnDirection = -1;
+    await this.view.prev();
+    if (mode === 'fade') {
+      this.playPageTransition(-1);
+    }
   }
 
   applySettings(settings: ReaderSettings): void {
@@ -317,8 +381,34 @@ export class EpubReaderAdapter implements ReaderEngine {
       oled: { bg: '#000000', fg: '#e5e7eb', link: '#e29578', imgFilter: 'brightness(0.85)' },
     }[settings.theme];
 
+    const setAttrIfChanged = (name: string, value: string) => {
+      if (renderer.getAttribute(name) !== value) {
+        renderer.setAttribute(name, value);
+      }
+    };
+
+    const animMode = settings.pageAnimation ?? 'slide';
+    if (animMode === 'slide' && !prefersReducedMotion()) {
+      if (!renderer.hasAttribute('animated')) renderer.setAttribute('animated', '');
+    } else if (renderer.hasAttribute('animated')) {
+      renderer.removeAttribute('animated');
+    }
+
+    const colSetting = settings.columns ?? 'auto';
+    const maxCols = colSetting === 1 ? '1' : '2';
     const widthPx =
-      settings.pageWidth === 'narrow' ? '560px' : settings.pageWidth === 'wide' ? '820px' : '680px';
+      colSetting === 1
+        ? settings.pageWidth === 'narrow'
+          ? '580px'
+          : settings.pageWidth === 'wide'
+            ? '820px'
+            : '700px'
+        : settings.pageWidth === 'narrow'
+          ? '520px'
+          : settings.pageWidth === 'wide'
+            ? '720px'
+            : '620px';
+
     const fontFamilyCss =
       settings.fontFamily === 'serif'
         ? 'font-family: "Iowan Old Style", "New York", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif !important;'
@@ -326,13 +416,19 @@ export class EpubReaderAdapter implements ReaderEngine {
           ? 'font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif !important;'
           : '';
 
-    renderer.setAttribute('flow', settings.flow);
-    renderer.setAttribute('max-inline-size', widthPx);
-    renderer.setAttribute('gap', '6%');
-    renderer.setAttribute('margin', settings.flow === 'scrolled' ? '32px' : '44px');
+    setAttrIfChanged('flow', settings.flow);
+    setAttrIfChanged('max-column-count', maxCols);
+    setAttrIfChanged('max-inline-size', widthPx);
+    setAttrIfChanged('max-block-size', '920px');
+    setAttrIfChanged('gap', colSetting === 1 ? '6%' : '8%');
+    // Generous vertical margin (68px > 48px floating top/bottom chrome) prevents any line clipping
+    setAttrIfChanged('margin', settings.flow === 'scrolled' ? '72px' : '68px');
 
+    // Setting `--theme-bg-color` on `:root` tells foliate-paginator's `#replaceBackground`
+    // to paint the full-bleed viewport gutter in `theme.bg`, eliminating white sidebars.
     renderer.setStyles?.(
-      `html {
+      `:root, html {
+         --theme-bg-color: ${theme.bg};
          font-size: ${settings.fontSize}px !important;
          line-height: ${settings.lineHeight} !important;
          background: ${theme.bg} !important;
@@ -342,14 +438,19 @@ export class EpubReaderAdapter implements ReaderEngine {
          ${fontFamilyCss}
        }
        body {
-         background: ${theme.bg} !important;
+         background: transparent !important;
          color: ${theme.fg} !important;
+         letter-spacing: 0.012em;
          ${fontFamilyCss}
        }
        p {
          line-height: ${settings.lineHeight} !important;
          text-align: justify;
          hanging-punctuation: first allow-end;
+       }
+       h1, h2, h3, h4 {
+         line-height: 1.35 !important;
+         letter-spacing: -0.01em;
        }
        a:link, a:visited {
          color: ${theme.link} !important;
@@ -458,6 +559,7 @@ export class EpubReaderAdapter implements ReaderEngine {
   }
 
   destroy(): void {
+    this.activePageAnim?.cancel();
     for (const cleanup of this.attachedDocs.values()) cleanup();
     this.attachedDocs.clear();
     this.currentDocs.clear();

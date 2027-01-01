@@ -45,47 +45,62 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   lineHeight: 1.75,
   fontFamily: 'serif',
   pageWidth: 'medium',
+  columns: 'auto',
+  pageAnimation: 'slide',
 };
 
 const THEME_STYLES: Record<
   ReaderSettings['theme'],
-  { label: string; bg: string; chromeBg: string; text: string; muted: string; border: string; swatch: string }
+  {
+    label: string;
+    bg: string;
+    chromeBg: string;
+    text: string;
+    muted: string;
+    border: string;
+    swatch: string;
+    spineShadow: string;
+  }
 > = {
   light: {
     label: '纯白',
     bg: '#FFFFFF',
-    chromeBg: 'rgba(255, 255, 255, 0.9)',
+    chromeBg: 'rgba(255, 255, 255, 0.92)',
     text: '#1C1917',
     muted: '#78716C',
     border: 'rgba(28, 25, 23, 0.08)',
     swatch: '#FFFFFF',
+    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.03) 38%, rgba(28,25,23,0.07) 50%, rgba(28,25,23,0.025) 62%, transparent 100%)',
   },
   sepia: {
     label: '纸张',
     bg: '#F5ECD9',
-    chromeBg: 'rgba(245, 236, 217, 0.92)',
+    chromeBg: 'rgba(245, 236, 217, 0.94)',
     text: '#3B2F2F',
     muted: '#7C6A5B',
     border: 'rgba(59, 47, 47, 0.12)',
     swatch: '#F5ECD9',
+    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.04) 38%, rgba(82,60,36,0.09) 50%, rgba(82,60,36,0.035) 62%, transparent 100%)',
   },
   dark: {
     label: '夜读',
     bg: '#1B1F27',
-    chromeBg: 'rgba(24, 28, 36, 0.92)',
+    chromeBg: 'rgba(24, 28, 36, 0.94)',
     text: '#E2E6ED',
     muted: '#94A3B8',
     border: 'rgba(255, 255, 255, 0.09)',
     swatch: '#1B1F27',
+    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.12) 38%, rgba(0,0,0,0.28) 50%, rgba(0,0,0,0.12) 62%, transparent 100%)',
   },
   oled: {
     label: '纯黑',
     bg: '#000000',
-    chromeBg: 'rgba(10, 10, 12, 0.92)',
+    chromeBg: 'rgba(10, 10, 12, 0.94)',
     text: '#E5E7EB',
     muted: '#9CA3AF',
     border: 'rgba(255, 255, 255, 0.12)',
     swatch: '#000000',
+    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.02) 48%, rgba(255,255,255,0.05) 50%, rgba(255,255,255,0.02) 52%, transparent 100%)',
   },
 };
 
@@ -132,6 +147,7 @@ export function ReaderPage({
   const [bookFormat, setBookFormat] = useState<'epub' | 'pdf'>('epub');
   const [chapterLabel, setChapterLabel] = useState<string>('');
   const [chapterHref, setChapterHref] = useState<string>('');
+  const [columnCount, setColumnCount] = useState<number>(1);
   const [toc, setToc] = useState<TocEntry[]>([]);
   const [progressPct, setProgressPct] = useState(0);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
@@ -209,6 +225,8 @@ export function ReaderPage({
             ? new EpubReaderAdapter(mountRef.current)
             : new PdfReaderAdapter(mountRef.current);
         engineRef.current = adapter;
+        // Pre-seed settings so first render immediately uses the active theme & margins
+        adapter.applySettings(settingsRef.current);
 
         const deviceId = await syncEngine.getOrCreateDeviceId();
         deviceIdRef.current = deviceId;
@@ -233,6 +251,7 @@ export function ReaderPage({
           setProgressPct(percentage);
           if (meta?.chapterLabel !== undefined) setChapterLabel(meta.chapterLabel);
           if (meta?.chapterHref !== undefined) setChapterHref(meta.chapterHref);
+          if (typeof meta?.columnCount === 'number') setColumnCount(meta.columnCount);
           tracker.recordActivity(percentage);
 
           if (progressTimerRef.current !== null) {
@@ -252,7 +271,6 @@ export function ReaderPage({
         adapter.onSelect((ev) => setSelection(ev));
 
         adapter.onTap?.((zone) => {
-          // If a selection popover or settings menu is open, dismiss it first
           if (selectionRef.current) {
             setSelection(null);
             adapter.clearSelection?.();
@@ -313,7 +331,6 @@ export function ReaderPage({
 
         setLoading(false);
 
-        // Cross-device sync banner if last read on another device
         const all = await localDb.userBooks.get(bookId);
         if (all?.last_device_id && all.last_device_id !== deviceId && all.progress_percent > 0) {
           setSyncNotice({
@@ -330,7 +347,6 @@ export function ReaderPage({
     }
     void boot();
 
-    // Keyboard actions are instant with zero transition delay (Emil rule #1)
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
@@ -488,7 +504,6 @@ export function ReaderPage({
     void runSync();
   }
 
-  // Compute origin-aware position anchored right above/below the selected text
   const popoverPosition = useMemo(() => {
     if (!selection) return null;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -514,6 +529,12 @@ export function ReaderPage({
   const activeFraction = scrubValue !== null ? scrubValue / 1000 : progressPct;
   const pctDisplay = Math.round(Math.max(0, Math.min(1, activeFraction)) * 100);
   const showSideRails = settings.flow === 'paginated' || bookFormat === 'pdf';
+  const showCenterSpine =
+    bookFormat === 'epub' &&
+    settings.flow === 'paginated' &&
+    columnCount >= 2 &&
+    !loading &&
+    !error;
 
   return (
     <div
@@ -525,9 +546,9 @@ export function ReaderPage({
         transition: 'background-color 200ms ease, color 200ms ease',
       }}
     >
-      {/* Floating Top Chrome */}
+      {/* Balanced 3-Column Floating Top Chrome */}
       <header
-        className="fixed inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-3 backdrop-blur-md sm:px-5"
+        className="fixed inset-x-0 top-0 z-30 grid h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-3 backdrop-blur-md sm:px-5"
         style={{
           backgroundColor: theme.chromeBg,
           borderBottom: `1px solid ${theme.border}`,
@@ -535,7 +556,8 @@ export function ReaderPage({
           transition: 'transform 220ms var(--ease-drawer)',
         }}
       >
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+        {/* Left Navigation */}
+        <div className="flex shrink-0 items-center gap-1">
           <Link
             to="/"
             aria-label="返回书架"
@@ -559,26 +581,22 @@ export function ReaderPage({
             <List className="h-4 w-4" />
             <span className="hidden sm:inline">目录</span>
           </button>
-
-          <span
-            aria-hidden="true"
-            className="mx-0.5 h-3.5 w-px opacity-20"
-            style={{ backgroundColor: theme.text }}
-          />
-
-          <div className="min-w-0">
-            <h1 className="font-editorial truncate text-sm font-medium leading-tight">
-              {bookTitle || '阅读器'}
-            </h1>
-            {chapterLabel && (
-              <p className="truncate text-[10px] leading-tight" style={{ color: theme.muted }}>
-                {chapterLabel}
-              </p>
-            )}
-          </div>
         </div>
 
-        <div className="relative flex items-center gap-1">
+        {/* Center Bounded Title & Chapter (strictly single-line truncated, never clips or overflows) */}
+        <div className="mx-auto flex min-w-0 max-w-md flex-col items-center justify-center text-center lg:max-w-lg">
+          <h1 className="font-editorial w-full truncate text-[13px] font-medium leading-4">
+            {bookTitle || '阅读器'}
+          </h1>
+          {chapterLabel && (
+            <p className="mt-0.5 w-full truncate text-[10px] leading-3" style={{ color: theme.muted }}>
+              {chapterLabel}
+            </p>
+          )}
+        </div>
+
+        {/* Right Controls */}
+        <div className="relative flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={() => {
@@ -613,14 +631,14 @@ export function ReaderPage({
             )}
           </button>
 
-          {/* Origin-Aware Typography & Theme Popover */}
+          {/* Origin-Aware Typography & Animation Popover */}
           {settingsOpen && (
             <div
-              className="popover-surface absolute right-0 top-11 z-40 w-72 rounded-2xl border border-stone-900/12 bg-white p-4 text-[#1C1917] shadow-2xl shadow-black/20"
+              className="popover-surface absolute right-0 top-11 z-40 w-76 rounded-2xl border border-stone-900/12 bg-white p-4 text-[#1C1917] shadow-2xl shadow-black/20"
               style={{ transformOrigin: 'top right' }}
             >
               <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold text-stone-800">阅读排版与主题</span>
+                <span className="text-xs font-semibold text-stone-800">阅读排版与动效</span>
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(false)}
@@ -733,6 +751,32 @@ export function ReaderPage({
                   </div>
 
                   <div className="mb-3 flex items-center justify-between">
+                    <span className="text-xs text-stone-600">版面栏数</span>
+                    <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+                      {(
+                        [
+                          { id: 'auto', label: '自动' },
+                          { id: 1, label: '单页' },
+                          { id: 2, label: '双页' },
+                        ] as const
+                      ).map((c) => (
+                        <button
+                          key={String(c.id)}
+                          type="button"
+                          onClick={() => updateSettings({ columns: c.id })}
+                          className={`pressable rounded-md px-2.5 py-1 font-medium ${
+                            (settings.columns ?? 'auto') === c.id
+                              ? 'bg-white text-[#1C1917] shadow-2xs'
+                              : 'text-stone-500'
+                          }`}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mb-3 flex items-center justify-between">
                     <span className="text-xs text-stone-600">版心宽度</span>
                     <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
                       {(
@@ -758,7 +802,7 @@ export function ReaderPage({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between">
+                  <div className="mb-3 flex items-center justify-between">
                     <span className="text-xs text-stone-600">翻页方式</span>
                     <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
                       {(['paginated', 'scrolled'] as const).map((flow) => (
@@ -777,12 +821,39 @@ export function ReaderPage({
                   </div>
                 </>
               )}
+
+              {/* Page-Turn Animation Selector (EPUB & PDF) */}
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-stone-600">翻页动画</span>
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+                  {(
+                    [
+                      { id: 'slide', label: '滑动' },
+                      { id: 'fade', label: '淡入' },
+                      { id: 'none', label: '无' },
+                    ] as const
+                  ).map((anim) => (
+                    <button
+                      key={anim.id}
+                      type="button"
+                      onClick={() => updateSettings({ pageAnimation: anim.id })}
+                      className={`pressable rounded-md px-2.5 py-1 font-medium ${
+                        (settings.pageAnimation ?? 'slide') === anim.id
+                          ? 'bg-white text-[#1C1917] shadow-2xs'
+                          : 'text-stone-500'
+                      }`}
+                    >
+                      {anim.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
         </div>
       </header>
 
-      {/* Main Full-Bleed Reading Viewport (never shifts layout when chrome toggles) */}
+      {/* Full-Bleed Reading Viewport */}
       <div className="relative flex-1 overflow-auto">
         {loading && (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 text-xs opacity-75">
@@ -802,6 +873,15 @@ export function ReaderPage({
           </div>
         )}
         <div ref={mountRef} className="h-full w-full select-text" />
+
+        {/* Subtle Center Book-Spine Crease for Two-Page Open-Book Spread */}
+        {showCenterSpine && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-y-14 left-1/2 z-10 w-8 -translate-x-1/2"
+            style={{ background: theme.spineShadow }}
+          />
+        )}
 
         {/* Desktop Fine-Pointer Quiet Edge Page-Turn Rails */}
         {showSideRails && !loading && !error && (
@@ -833,10 +913,10 @@ export function ReaderPage({
       {/* Whisper-Quiet Running Folio (visible when chrome is hidden) */}
       {!chromeVisible && !loading && !error && (
         <div
-          className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex items-center justify-between px-5 py-2 text-[11px] opacity-50"
+          className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex items-center justify-between px-6 py-2.5 text-[11px] opacity-55"
           style={{
             color: theme.muted,
-            paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+            paddingBottom: 'max(0.6rem, env(safe-area-inset-bottom))',
           }}
         >
           <span className="max-w-[65%] truncate">{chapterLabel || bookTitle}</span>
@@ -844,7 +924,7 @@ export function ReaderPage({
         </div>
       )}
 
-      {/* Return-to-Previous-Location Undo Pill (after TOC jump or scrubber drag) */}
+      {/* Return-to-Previous-Location Undo Pill */}
       {returnSpot && chromeVisible && (
         <button
           type="button"
@@ -881,7 +961,6 @@ export function ReaderPage({
             <span className="hidden sm:inline">上一页</span>
           </button>
 
-          {/* Interactive Scrubber */}
           <div className="relative flex flex-1 items-center">
             {scrubValue !== null && (
               <div className="popover-surface pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 rounded-full bg-[#1C1917] px-3 py-1 text-[11px] font-medium text-[#FAF8F4] shadow-md tabular-nums">

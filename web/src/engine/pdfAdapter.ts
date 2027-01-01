@@ -21,6 +21,10 @@ export interface PdfAnnotationInput {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
 export class PdfReaderAdapter implements ReaderEngine {
   private loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
   private pdf: pdfjsLib.PDFDocumentProxy | null = null;
@@ -32,17 +36,19 @@ export class PdfReaderAdapter implements ReaderEngine {
   private currentPage = 1;
   private pageCount = 0;
   private scale = 1.25;
+  private pageAnimation: 'slide' | 'fade' | 'none' = 'slide';
+  private activePageAnim: Animation | null = null;
   private annotations: PdfAnnotationInput[] = [];
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
   private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
   private renderGeneration = 0;
   private selectionCleanup: (() => void) | null = null;
-  private pageClickCleanup: (() => void) | null = null;
+  private gestureCleanup: (() => void) | null = null;
 
   constructor(private readonly mountTo: HTMLElement) {
     this.pageEl = document.createElement('div');
-    this.pageEl.className = 'pdf-page relative mx-auto my-14 rounded-sm bg-white shadow-xl shadow-black/10 ring-1 ring-black/[0.06]';
+    this.pageEl.className = 'pdf-page relative mx-auto my-16 rounded-sm bg-white shadow-xl shadow-black/10 ring-1 ring-black/[0.06]';
     this.pageEl.style.position = 'relative';
 
     this.canvas = document.createElement('canvas');
@@ -62,17 +68,53 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.highlightSvg.style.pointerEvents = 'none';
     this.pageEl.append(this.highlightSvg);
 
+    // Momentum-aware horizontal swipe + tap zone handler
+    let touchStart: { x: number; y: number; time: number } | null = null;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        touchStart = null;
+        return;
+      }
+      const t = e.touches[0];
+      touchStart = { x: t.clientX, y: t.clientY, time: Date.now() };
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (!touchStart || e.changedTouches.length !== 1) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        touchStart = null;
+        return;
+      }
+      const t = e.changedTouches[0];
+      const dx = t.clientX - touchStart.x;
+      const dy = t.clientY - touchStart.y;
+      const dt = Math.max(1, Date.now() - touchStart.time);
+      const velocity = Math.abs(dx) / dt;
+      touchStart = null;
+
+      if (Math.abs(dx) > Math.abs(dy) * 1.4 && (Math.abs(dx) >= 56 || velocity > 0.18)) {
+        if (dx < 0) void this.next();
+        else void this.prev();
+      }
+    };
     const onClick = (e: MouseEvent) => {
       if (!this.tapCb) return;
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
       const ratio = window.innerWidth > 0 ? e.clientX / window.innerWidth : 0.5;
       const zone: 'left' | 'center' | 'right' =
-        ratio < 0.24 ? 'left' : ratio > 0.76 ? 'right' : 'center';
+        ratio < 0.22 ? 'left' : ratio > 0.78 ? 'right' : 'center';
       this.tapCb(zone);
     };
+
+    this.pageEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    this.pageEl.addEventListener('touchend', onTouchEnd, { passive: true });
     this.pageEl.addEventListener('click', onClick);
-    this.pageClickCleanup = () => this.pageEl.removeEventListener('click', onClick);
+    this.gestureCleanup = () => {
+      this.pageEl.removeEventListener('touchstart', onTouchStart);
+      this.pageEl.removeEventListener('touchend', onTouchEnd);
+      this.pageEl.removeEventListener('click', onClick);
+    };
 
     mountTo.replaceChildren(this.pageEl);
   }
@@ -92,7 +134,7 @@ export class PdfReaderAdapter implements ReaderEngine {
       initialAnchor?.type === 'pdf-rect' && initialAnchor.page >= 1
         ? Math.min(initialAnchor.page, this.pageCount)
         : 1;
-    await this.renderPage(startPage);
+    await this.renderPage(startPage, 0);
   }
 
   getToc(): TocEntry[] {
@@ -109,7 +151,8 @@ export class PdfReaderAdapter implements ReaderEngine {
     if (href.startsWith('page:')) {
       const p = Number(href.slice(5));
       if (Number.isFinite(p) && p >= 1 && p <= this.pageCount) {
-        await this.renderPage(p);
+        const dir: 1 | -1 | 0 = p > this.currentPage ? 1 : p < this.currentPage ? -1 : 0;
+        await this.renderPage(p, dir);
       }
     }
   }
@@ -118,14 +161,44 @@ export class PdfReaderAdapter implements ReaderEngine {
     if (this.pageCount <= 0) return;
     const clamped = Math.max(0, Math.min(1, fraction));
     const targetPage = Math.max(1, Math.min(this.pageCount, Math.round(clamped * (this.pageCount - 1)) + 1));
-    await this.renderPage(targetPage);
+    await this.renderPage(targetPage, 0);
   }
 
   clearSelection(): void {
     window.getSelection()?.removeAllRanges();
   }
 
-  private async renderPage(pageNumber: number): Promise<void> {
+  private playPageTransition(dir: 1 | -1 | 0) {
+    if (dir === 0 || this.pageAnimation === 'none' || prefersReducedMotion()) return;
+    if (typeof this.pageEl.animate !== 'function') return;
+    this.activePageAnim?.cancel();
+
+    if (this.pageAnimation === 'fade') {
+      this.activePageAnim = this.pageEl.animate(
+        [
+          { opacity: 0.45, transform: 'scale(0.992)' },
+          { opacity: 1, transform: 'scale(1)' },
+        ],
+        {
+          duration: 190,
+          easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+        },
+      );
+    } else {
+      this.activePageAnim = this.pageEl.animate(
+        [
+          { opacity: 0.4, transform: `translateX(${dir * 28}px)` },
+          { opacity: 1, transform: 'translateX(0)' },
+        ],
+        {
+          duration: 240,
+          easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
+        },
+      );
+    }
+  }
+
+  private async renderPage(pageNumber: number, dir: 1 | -1 | 0 = 0): Promise<void> {
     if (!this.pdf) return;
     const generation = ++this.renderGeneration;
     const page = await this.pdf.getPage(pageNumber);
@@ -186,6 +259,7 @@ export class PdfReaderAdapter implements ReaderEngine {
 
     this.currentPage = pageNumber;
     this.redrawHighlights();
+    this.playPageTransition(dir);
     const pct = this.pageCount > 1 ? (pageNumber - 1) / (this.pageCount - 1) : 1;
     this.relocateCb?.(
       { type: 'pdf-rect', page: pageNumber, rects: [] },
@@ -286,28 +360,29 @@ export class PdfReaderAdapter implements ReaderEngine {
 
   async goTo(anchor: Anchor): Promise<void> {
     if (anchor.type === 'pdf-rect') {
-      await this.renderPage(anchor.page);
+      await this.renderPage(anchor.page, 0);
     }
   }
 
   async next(): Promise<void> {
     if (this.currentPage < this.pageCount) {
-      await this.renderPage(this.currentPage + 1);
+      await this.renderPage(this.currentPage + 1, 1);
     }
   }
 
   async prev(): Promise<void> {
     if (this.currentPage > 1) {
-      await this.renderPage(this.currentPage - 1);
+      await this.renderPage(this.currentPage - 1, -1);
     }
   }
 
   applySettings(settings: ReaderSettings): void {
+    this.pageAnimation = settings.pageAnimation ?? 'slide';
     const nextScale = Math.max(0.75, settings.fontSize / 14);
     if (Math.abs(nextScale - this.scale) < 0.001) return;
     this.scale = nextScale;
     if (this.pdf) {
-      void this.renderPage(this.currentPage);
+      void this.renderPage(this.currentPage, 0);
     }
   }
 
@@ -334,9 +409,10 @@ export class PdfReaderAdapter implements ReaderEngine {
 
   destroy(): void {
     this.renderGeneration++;
+    this.activePageAnim?.cancel();
     this.textLayer?.cancel();
     this.selectionCleanup?.();
-    this.pageClickCleanup?.();
+    this.gestureCleanup?.();
     void this.loadingTask?.destroy();
     this.loadingTask = null;
     this.pdf = null;
