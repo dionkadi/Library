@@ -7,3 +7,4 @@ pub mod jobs;
 pub mod library;
 pub mod parser;
 pub mod storage;
+pub mod sync;
