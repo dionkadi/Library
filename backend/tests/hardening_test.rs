@@ -482,3 +482,79 @@ async fn search_matches_chinese_substrings_and_custom_title() {
     assert!(empty.books.is_empty());
     assert!(empty.notes.is_empty());
 }
+
+#[tokio::test]
+async fn retry_parse_bumps_sync_version() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "secret-key-32-bytes-long-for-tests".into(),
+    ));
+    let auth = AuthService::new(
+        pools.clone(),
+        "jwt-secret-key-with-at-least-32-chars".into(),
+        Some("boot".into()),
+    );
+    let admin = auth
+        .bootstrap_admin("boot", "admin", "a@e.com", "Password123!")
+        .await
+        .unwrap();
+
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage.clone()));
+    let lib = LibraryService::new(
+        pools.clone(),
+        storage.clone(),
+        jobs.clone(),
+        200 * 1024 * 1024,
+        500 * 1024 * 1024,
+    );
+    let sync = SyncService::new(pools.clone());
+
+    let epub = make_epub_bytes("Retry Parse Test");
+    let sha = hex::encode(Sha256::digest(&epub));
+    let init = lib
+        .upload_init(
+            &admin.id,
+            UploadInitInput {
+                sha256: sha.clone(),
+                format: "epub".into(),
+                size_bytes: epub.len() as u64,
+                filename: "retry.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let key = format!("books/{}/{}.epub", &sha[..2], sha);
+    storage
+        .put_bytes(&key, epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    let book_id = lib
+        .upload_complete(&admin.id, &init.file_id, "retry.epub")
+        .await
+        .unwrap();
+
+    // Simulate a parse failure landing in book_files without touching sync_version.
+    sqlx::query(
+        "UPDATE book_files SET parse_status = 'failed', parse_error = 'boom' WHERE id = ?1",
+    )
+    .bind(&init.file_id)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+
+    let before = sync.pull(&admin.id, 0).await.unwrap();
+    let before_ver = before.sync_version;
+    assert_eq!(before.user_books.len(), 1);
+    assert_eq!(before.user_books[0].parse_status, "failed");
+
+    lib.retry_parse(&admin.id, &book_id).await.unwrap();
+
+    let delta = sync.pull(&admin.id, before_ver).await.unwrap();
+    assert_eq!(delta.user_books.len(), 1);
+    assert_eq!(delta.user_books[0].book_id, book_id);
+    assert_eq!(delta.user_books[0].parse_status, "pending");
+}

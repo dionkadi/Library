@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Trash2,
   Check,
+  MoreHorizontal,
 } from 'lucide-react';
 import { localDb, type LocalUserBook } from '../../sync/db';
 import { apiClient, apiFetchBlob } from '../../api/client';
@@ -20,6 +21,7 @@ import { UploadModal } from '../upload/UploadModal';
 import { loadCoverUrl, peekCoverUrl } from './coverCache';
 import { downloadBookBlobWithFallback } from '../reader/bookLoader';
 import { toast } from '../../components/Toast';
+import { BookDetailModal } from './BookDetailModal';
 
 const STATUS_LABELS: Record<string, string> = {
   all: '全部',
@@ -106,7 +108,7 @@ export function BookCover({ book }: { book: LocalUserBook }) {
           >
             {book.format}
           </span>
-          <p className="font-editorial line-clamp-4 text-sm font-medium leading-snug">
+          <p className="font-editorial line-clamp-4 break-words [overflow-wrap:anywhere] text-sm font-medium leading-snug">
             {title}
           </p>
           <span
@@ -139,7 +141,7 @@ export function BookCover({ book }: { book: LocalUserBook }) {
   );
 }
 
-export function BookshelfPage({ onSync }: { onSync?: () => void }) {
+export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmin?: boolean }) {
   const liveBooks = useLiveQuery(
     () => localDb.userBooks.toArray(),
     [],
@@ -152,6 +154,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
   const [filter, setFilter] = useState<string>('all');
   const [query, setQuery] = useState('');
   const [showUpload, setShowUpload] = useState(false);
+  const [detailBookId, setDetailBookId] = useState<string | null>(null);
 
   const pinnedSet = new Set((liveCached ?? []).filter((c) => c.pinned).map((c) => c.bookId));
   const books = (liveBooks ?? [])
@@ -159,6 +162,9 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
     .sort((a, b) => (b.last_read_at ?? b.updated_at) - (a.last_read_at ?? a.updated_at));
 
   const totalReadSeconds = books.reduce((sum, b) => sum + (b.total_read_seconds || 0), 0);
+  const detailBook = detailBookId
+    ? (liveBooks ?? []).find((b) => b.book_id === detailBookId && !b.deleted_at) ?? null
+    : null;
 
   async function runServerSearch(q: string, seq: number) {
     if (!q) return;
@@ -389,7 +395,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+        <div className="grid grid-cols-2 items-stretch gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {visible.map((book, idx) => {
             const authors = (() => {
               try {
@@ -404,10 +410,13 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
             return (
               <article
                 key={book.book_id}
-                className="book-card card-enter group flex flex-col"
+                className="book-card card-enter group flex h-full flex-col"
                 style={{ animationDelay: `${staggerDelay}ms` }}
               >
-                <Link to={`/read/${book.book_id}`} className="block focus:outline-none">
+                <Link
+                  to={`/read/${book.book_id}`}
+                  className="flex flex-1 flex-col focus:outline-none"
+                >
                   <BookCover book={book} />
                   <h3 className="mt-2.5 line-clamp-2 text-[13px] font-semibold leading-snug text-[#1C1917] group-hover:text-[#A64B2A]">
                     {book.custom_title || book.title}
@@ -417,7 +426,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
                   )}
                 </Link>
 
-                <div className="mt-2 flex items-center justify-between text-[11px] text-stone-500 tabular-nums">
+                <div className="mt-auto flex items-center justify-between pt-2 text-[11px] text-stone-500 tabular-nums">
                   {book.parse_status === 'pending' || book.parse_status === 'uploading' ? (
                     <span className="inline-flex items-center gap-1 text-amber-700">
                       <RefreshCw className="h-3 w-3 animate-spin" />
@@ -452,7 +461,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
                   <button
                     type="button"
                     onClick={() => void handleTogglePin(book)}
-                    className={`pressable inline-flex items-center gap-1 text-[11px] ${
+                    className={`pressable inline-flex min-h-[36px] items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] sm:min-h-0 sm:px-0 sm:py-0.5 ${
                       isPinned
                         ? 'font-medium text-[#A64B2A]'
                         : 'text-stone-400 hover:text-stone-700'
@@ -462,15 +471,30 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
                     <span>{isPinned ? '已固定离线' : '固定离线'}</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteBook(book)}
-                    aria-label="移出书架"
-                    title="移出书架"
-                    className="pressable rounded p-1 text-stone-400 hover:bg-rose-50 hover:text-rose-600"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      data-testid={`book-detail-${book.book_id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDetailBookId(book.book_id);
+                      }}
+                      aria-label="书籍详情"
+                      title="书籍详情"
+                      className="pressable inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 sm:min-h-0 sm:min-w-0 sm:p-1"
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteBook(book)}
+                      aria-label="移出书架"
+                      title="移出书架"
+                      className="pressable inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600 sm:min-h-0 sm:min-w-0 sm:p-1"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               </article>
             );
@@ -484,6 +508,15 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
           onUploaded={() => {
             onSync?.();
           }}
+        />
+      )}
+
+      {detailBook && (
+        <BookDetailModal
+          book={detailBook}
+          isAdmin={isAdmin}
+          onClose={() => setDetailBookId(null)}
+          onSync={onSync}
         />
       )}
     </div>

@@ -321,11 +321,15 @@ impl LibraryService {
         .await?
         .ok_or_else(|| AppError::BadRequest("book is not in failed parse state".into()))?;
 
+        let now = now_ms();
+        let mut tx = self.pools.write.begin().await?;
         sqlx::query("UPDATE book_files SET parse_status = 'pending', parse_error = NULL, updated_at = ?1 WHERE id = ?2")
-            .bind(now_ms())
+            .bind(now)
             .bind(&file_id)
-            .execute(&self.pools.write)
+            .execute(&mut *tx)
             .await?;
+        bump_book_sync_versions(&mut tx, book_id, now).await?;
+        tx.commit().await?;
         self.jobs.enqueue_parse(&file_id, &title).await
     }
 
