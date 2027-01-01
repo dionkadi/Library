@@ -1,3 +1,4 @@
+use crate::db::new_id;
 use crate::error::AppError;
 use crate::storage::local::LocalDiskStorage;
 use axum::{
@@ -10,9 +11,34 @@ use axum::{
 };
 use futures_util::StreamExt;
 use http_range_header::parse_range_header;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio_util::io::ReaderStream;
+
+/// RAII cleanup guard: removes an in-flight `.uploading` temp file unless disarmed
+/// after a successful atomic rename.
+struct TempUploadGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempUploadGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 pub fn local_storage_router(local: Arc<LocalDiskStorage>) -> Router {
     Router::new()
@@ -32,7 +58,12 @@ async fn handle_put(
             .await
             .map_err(|e| AppError::Internal(format!("mkdir: {e}")))?;
     }
-    let tmp_path = path.with_extension("uploading");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::Internal("invalid storage path".into()))?;
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.uploading", new_id()));
+    let mut guard = TempUploadGuard::new(tmp_path.clone());
     let mut file = tokio::fs::File::create(&tmp_path)
         .await
         .map_err(|e| AppError::Internal(format!("create file: {e}")))?;
@@ -44,7 +75,6 @@ async fn handle_put(
         written += data.len() as u64;
         if let Some(max) = claims.max_bytes {
             if written > max {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(AppError::PayloadTooLarge("uploaded size exceeds declared limit".into()));
             }
         }
@@ -55,9 +85,11 @@ async fn handle_put(
     file.flush()
         .await
         .map_err(|e| AppError::Internal(format!("flush: {e}")))?;
+    drop(file);
     tokio::fs::rename(&tmp_path, &path)
         .await
         .map_err(|e| AppError::Internal(format!("rename: {e}")))?;
+    guard.disarm();
     Ok(StatusCode::OK)
 }
 

@@ -48,6 +48,43 @@ fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
 
+fn sha256_bytes(input: &str) -> [u8; 32] {
+    Sha256::digest(input.as_bytes()).into()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn normalize_username(username: &str) -> Result<String, AppError> {
+    let trimmed = username.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 64 {
+        return Err(AppError::BadRequest("username must be 1-64 characters".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_email(email: &str) -> Result<String, AppError> {
+    let trimmed = email.trim();
+    let len = trimmed.chars().count();
+    if len < 3 || len > 254 || !trimmed.contains('@') {
+        return Err(AppError::BadRequest("invalid email".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_device_name(device_name: &str) -> String {
+    device_name.trim().chars().take(128).collect()
+}
+
 impl AuthService {
     pub fn new(pools: DbPools, jwt_secret: String, bootstrap_token: Option<String>) -> Self {
         Self {
@@ -72,9 +109,12 @@ impl AuthService {
             .bootstrap_token
             .as_deref()
             .ok_or_else(|| AppError::Forbidden("bootstrap disabled".into()))?;
-        if token != expected {
+        // Compare SHA-256 digests in constant time to avoid token-length/timing leaks.
+        if !constant_time_eq(&sha256_bytes(token), &sha256_bytes(expected)) {
             return Err(AppError::Unauthorized("invalid bootstrap token".into()));
         }
+        let username = normalize_username(username)?;
+        let email = normalize_email(email)?;
         if password.len() < 8 {
             return Err(AppError::BadRequest("password must be at least 8 chars".into()));
         }
@@ -96,8 +136,8 @@ impl AuthService {
              VALUES (?1, ?2, ?3, ?4, 'admin', ?5, ?5)",
         )
         .bind(&user_id)
-        .bind(username)
-        .bind(email)
+        .bind(&username)
+        .bind(&email)
         .bind(&pw_hash)
         .bind(now)
         .execute(&mut *tx)
@@ -111,8 +151,8 @@ impl AuthService {
         tx.commit().await?;
         Ok(UserPublic {
             id: user_id,
-            username: username.to_string(),
-            email: email.to_string(),
+            username,
+            email,
             role: "admin".to_string(),
         })
     }
@@ -153,6 +193,8 @@ impl AuthService {
         email: &str,
         password: &str,
     ) -> Result<UserPublic, AppError> {
+        let username = normalize_username(username)?;
+        let email = normalize_email(email)?;
         if password.len() < 8 {
             return Err(AppError::BadRequest("password must be at least 8 chars".into()));
         }
@@ -180,8 +222,8 @@ impl AuthService {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
         )
         .bind(&user_id)
-        .bind(username)
-        .bind(email)
+        .bind(&username)
+        .bind(&email)
         .bind(&pw_hash)
         .bind(&role)
         .bind(now)
@@ -204,8 +246,8 @@ impl AuthService {
         tx.commit().await?;
         Ok(UserPublic {
             id: user_id,
-            username: username.to_string(),
-            email: email.to_string(),
+            username,
+            email,
             role,
         })
     }
@@ -217,6 +259,8 @@ impl AuthService {
         device_id: &str,
         device_name: &str,
     ) -> Result<AuthTokens, AppError> {
+        let identifier = identifier.trim();
+        let device_name = normalize_device_name(device_name);
         let row: Option<(String, String, String, String, String, Option<i64>)> = sqlx::query_as(
             "SELECT id, username, email, password_hash, role, disabled_at
              FROM users WHERE username = ?1 OR email = ?1",
@@ -247,7 +291,7 @@ impl AuthService {
         .bind(&id)
         .bind(&token_hash)
         .bind(device_id)
-        .bind(device_name)
+        .bind(&device_name)
         .bind(now + REFRESH_TTL_MS)
         .bind(now)
         .execute(&self.pools.write)

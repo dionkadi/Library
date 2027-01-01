@@ -11,6 +11,18 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+/// Map a non-success R2/S3 HTTP status code to a uniform `AppError`.
+///
+/// 416 Range Not Satisfiable is a client error (bad Range header), not an
+/// internal storage failure, so it maps to `BadRequest`.
+pub fn map_r2_http_status(status: u16, context: &str) -> AppError {
+    match status {
+        416 => AppError::BadRequest("range not satisfiable".into()),
+        404 => AppError::NotFound("object not found".into()),
+        _ => AppError::Internal(format!("{context} status {status}")),
+    }
+}
+
 pub struct R2Storage {
     bucket: Bucket,
     credentials: Credentials,
@@ -31,7 +43,8 @@ impl R2Storage {
             .map_err(|e| AppError::Internal(format!("invalid R2 bucket: {e}")))?;
         let credentials = Credentials::new(access_key_id.to_string(), secret_access_key.to_string());
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| AppError::Internal(format!("reqwest init: {e}")))?;
         Ok(Self {
@@ -126,7 +139,7 @@ impl Storage for R2Storage {
             .await
             .map_err(|e| AppError::Internal(format!("R2 get failed: {e}")))?;
         if !resp.status().is_success() {
-            return Err(AppError::Internal(format!("R2 get status {}", resp.status())));
+            return Err(map_r2_http_status(resp.status().as_u16(), "R2 get"));
         }
         let mut file = tokio::fs::File::create(dest)
             .await
@@ -159,7 +172,7 @@ impl Storage for R2Storage {
             return Err(AppError::NotFound("object not found".into()));
         }
         if !resp.status().is_success() {
-            return Err(AppError::Internal(format!("R2 stream status {}", resp.status())));
+            return Err(map_r2_http_status(resp.status().as_u16(), "R2 stream"));
         }
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
         let content_length = resp

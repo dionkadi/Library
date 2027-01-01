@@ -17,6 +17,8 @@ const REFRESH_COOKIE: &str = "lib_refresh";
 pub struct AuthApiState {
     pub service: Arc<AuthService>,
     pub rate_limiter: Arc<RateLimiter>,
+    /// Separate, more generous per-IP limiter for token refresh (silent re-auth).
+    pub refresh_rate_limiter: Arc<RateLimiter>,
     pub cookie_secure: bool,
 }
 
@@ -143,8 +145,10 @@ async fn handle_login(
 
 async fn handle_refresh(
     State(st): State<Arc<AuthApiState>>,
+    headers: HeaderMap,
     jar: CookieJar,
 ) -> Result<(CookieJar, Json<AccessRes>), AppError> {
+    st.refresh_rate_limiter.check(&client_ip_key(&headers))?;
     let cookie = jar
         .get(REFRESH_COOKIE)
         .ok_or_else(|| AppError::Unauthorized("missing refresh cookie".into()))?;

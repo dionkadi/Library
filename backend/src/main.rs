@@ -57,6 +57,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_state = Arc::new(AuthApiState {
         service: auth_service,
         rate_limiter: Arc::new(RateLimiter::new(30, Duration::from_secs(60))),
+        refresh_rate_limiter: Arc::new(RateLimiter::new(120, Duration::from_secs(60))),
         cookie_secure: cfg.cookie_secure,
     });
 

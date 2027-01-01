@@ -281,7 +281,7 @@ impl JobRunner {
         let targets: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT bf.id, bf.storage_key, bf.cover_key
              FROM book_files bf
-             WHERE (bf.parse_status = 'uploading' AND bf.created_at <= ?1)
+             WHERE (bf.parse_status = 'uploading' AND bf.updated_at <= ?1)
                 OR (
                     NOT EXISTS (
                         SELECT 1 FROM books b

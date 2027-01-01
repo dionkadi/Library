@@ -2,6 +2,37 @@ use crate::db::{now_ms, DbPools};
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 
+const ALLOWED_SHELF_STATUSES: [&str; 4] = ["unread", "reading", "finished", "archived"];
+
+fn validate_shelf_status(status: &str) -> Result<(), AppError> {
+    if ALLOWED_SHELF_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(format!(
+            "invalid shelf_status: {status}; expected one of unread, reading, finished, archived"
+        )))
+    }
+}
+
+fn validate_anchor_type(anchor_type: &str) -> Result<(), AppError> {
+    match anchor_type {
+        "epub-cfi" | "pdf-rect" => Ok(()),
+        _ => Err(AppError::BadRequest(format!(
+            "invalid anchor_type: {anchor_type}; expected epub-cfi or pdf-rect"
+        ))),
+    }
+}
+
+fn validate_progress_anchor(anchor_json: &str) -> Result<(), AppError> {
+    let value: serde_json::Value = serde_json::from_str(anchor_json)
+        .map_err(|_| AppError::BadRequest("invalid progress_anchor_json".into()))?;
+    let anchor_type = value
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::BadRequest("progress_anchor_json missing type".into()))?;
+    validate_anchor_type(anchor_type)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProgressMutation {
     pub book_id: String,
@@ -180,6 +211,17 @@ impl SyncService {
     }
 
     pub async fn push(&self, user_id: &str, payload: SyncPushPayload) -> Result<SyncPushResult, AppError> {
+        // Validate all enum-like fields before opening a transaction or binding to SQLite.
+        for p in &payload.progress {
+            if let Some(ref status) = p.shelf_status {
+                validate_shelf_status(status)?;
+            }
+            validate_progress_anchor(&p.progress_anchor_json)?;
+        }
+        for a in &payload.annotations {
+            validate_anchor_type(&a.anchor_type)?;
+        }
+
         let now = now_ms();
         let mut tx = self.pools.write.begin().await?;
 
@@ -194,12 +236,11 @@ impl SyncService {
 
         // 1. Reading progress (LWW by last_read_at)
         for p in payload.progress {
-            let status = p.shelf_status.unwrap_or_else(|| "reading".into());
             sqlx::query(
                 "UPDATE user_books
                  SET progress_anchor_json = ?1,
                      progress_percent = ?2,
-                     shelf_status = ?3,
+                     shelf_status = COALESCE(?3, shelf_status),
                      last_device_id = ?4,
                      last_read_at = ?5,
                      sync_version = ?6,
@@ -209,7 +250,7 @@ impl SyncService {
             )
             .bind(&p.progress_anchor_json)
             .bind(p.progress_percent.clamp(0.0, 1.0))
-            .bind(&status)
+            .bind(p.shelf_status.as_deref())
             .bind(&p.device_id)
             .bind(p.last_read_at)
             .bind(ver)

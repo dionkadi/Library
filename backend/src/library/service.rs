@@ -3,8 +3,28 @@ use crate::error::AppError;
 use crate::jobs::JobRunner;
 use crate::storage::{PresignedUrl, Storage, StreamedObject};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+pub const ALLOWED_SHELF_STATUSES: [&str; 4] = ["unread", "reading", "finished", "archived"];
+
+fn validate_shelf_status(status: &str) -> Result<(), AppError> {
+    if ALLOWED_SHELF_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(format!(
+            "invalid shelf_status: {status}; expected one of unread, reading, finished, archived"
+        )))
+    }
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct UploadInitInput {
@@ -133,13 +153,67 @@ impl LibraryService {
             });
         }
 
+        // Resume an in-flight (uploading) row for the same sha256/uploader/format.
+        // A row owned by someone else or with a different format is a true conflict.
+        if let Some((file_id, storage_key, format, uploaded_by, existing_cover_key)) =
+            sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>)>(
+                "SELECT id, storage_key, format, uploaded_by, cover_key FROM book_files
+                 WHERE sha256 = ?1 AND parse_status = 'uploading'",
+            )
+            .bind(&sha)
+            .fetch_optional(&self.pools.read)
+            .await?
+        {
+            if format != input.format || uploaded_by.as_deref() != Some(user_id) {
+                return Err(AppError::Conflict(
+                    "upload with same sha256 already in progress".into(),
+                ));
+            }
+            let requested_cover_key =
+                input.has_client_cover.then(|| format!("covers/{file_id}/thumb.webp"));
+            let effective_cover_key = requested_cover_key.clone().or(existing_cover_key);
+            sqlx::query(
+                "UPDATE book_files
+                 SET size_bytes = ?1, cover_key = COALESCE(?2, cover_key), updated_at = ?3
+                 WHERE id = ?4",
+            )
+            .bind(input.size_bytes as i64)
+            .bind(&requested_cover_key)
+            .bind(now)
+            .bind(&file_id)
+            .execute(&self.pools.write)
+            .await?;
+
+            let content_type = if format == "epub" { "application/epub+zip" } else { "application/pdf" };
+            let book_upload = self
+                .storage
+                .presign_put(&storage_key, content_type, input.size_bytes, Duration::from_secs(900))
+                .await?;
+            let cover_upload = match effective_cover_key {
+                Some(ref ck) => Some(
+                    self.storage
+                        .presign_put(ck, "image/webp", 5 * 1024 * 1024, Duration::from_secs(900))
+                        .await?,
+                ),
+                None => None,
+            };
+
+            return Ok(UploadInitOutput {
+                deduplicated: false,
+                file_id,
+                book_id: None,
+                book_upload: Some(book_upload),
+                cover_upload,
+            });
+        }
+
         let file_id = new_id();
         let storage_key = format!("books/{}/{}.{}", &sha[..2], sha, input.format);
         let cover_key = input.has_client_cover.then(|| format!("covers/{file_id}/thumb.webp"));
 
         sqlx::query(
-            "INSERT INTO book_files (id, sha256, format, size_bytes, storage_key, cover_key, parse_status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'uploading', ?7, ?7)",
+            "INSERT INTO book_files (id, sha256, format, size_bytes, storage_key, cover_key, uploaded_by, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'uploading', ?8, ?8)",
         )
         .bind(&file_id)
         .bind(&sha)
@@ -147,6 +221,7 @@ impl LibraryService {
         .bind(input.size_bytes as i64)
         .bind(&storage_key)
         .bind(&cover_key)
+        .bind(user_id)
         .bind(now)
         .execute(&self.pools.write)
         .await
@@ -176,13 +251,26 @@ impl LibraryService {
     }
 
     pub async fn upload_complete(&self, user_id: &str, file_id: &str, filename: &str) -> Result<String, AppError> {
-        let (storage_key, expected_size, cover_key): (String, i64, Option<String>) = sqlx::query_as(
-            "SELECT storage_key, size_bytes, cover_key FROM book_files WHERE id = ?1 AND parse_status = 'uploading'",
+        let (storage_key, expected_size, cover_key, uploaded_by): (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT storage_key, size_bytes, cover_key, uploaded_by FROM book_files
+             WHERE id = ?1 AND parse_status = 'uploading'",
         )
         .bind(file_id)
         .fetch_optional(&self.pools.read)
         .await?
         .ok_or_else(|| AppError::NotFound("uploading file not found".into()))?;
+        // Legacy/seed rows have uploaded_by NULL and remain completable; a row owned
+        // by another user must not be completable by the caller.
+        if let Some(owner) = uploaded_by {
+            if owner != user_id {
+                return Err(AppError::NotFound("uploading file not found".into()));
+            }
+        }
 
         let meta = self
             .storage
@@ -300,11 +388,11 @@ impl LibraryService {
 
         let key = cover_key.ok_or_else(|| AppError::NotFound("cover not available".into()))?;
         let tmp = std::env::temp_dir().join(format!("cover-{}.webp", new_id()));
+        let _guard = TempFileGuard(tmp.clone());
         self.storage.download_to_file(&key, &tmp).await?;
         let bytes = tokio::fs::read(&tmp)
             .await
             .map_err(|e| AppError::Internal(format!("read cover: {e}")))?;
-        let _ = tokio::fs::remove_file(&tmp).await;
         Ok(bytes)
     }
 
@@ -343,6 +431,9 @@ impl LibraryService {
         shared_title: Option<String>,
         shared_authors_json: Option<String>,
     ) -> Result<(), AppError> {
+        if let Some(ref status) = shelf_status {
+            validate_shelf_status(status)?;
+        }
         let now = now_ms();
         let mut tx = self.pools.write.begin().await?;
         let ver = Self::next_sync_version(&mut tx, user_id).await?;
