@@ -10,6 +10,8 @@ interface StatsData {
   daily: Array<{ day: string; seconds: number }>;
 }
 
+const EMPTY_STATS: StatsData = { total_seconds: 0, daily: [] };
+
 function formatReadTime(seconds: number): string {
   if (seconds < 60) return `${seconds} 秒`;
   const m = Math.floor(seconds / 60);
@@ -19,34 +21,65 @@ function formatReadTime(seconds: number): string {
   return remM > 0 ? `${h} 小时 ${remM} 分` : `${h} 小时`;
 }
 
-function isoDateUTC(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+/** Local calendar day key (YYYY-MM-DD) matching the server's tz-shifted bucket. */
+function localDayKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatCalendarDay(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 export function StatsPage() {
-  const [stats, setStats] = useState<StatsData>({ total_seconds: 0, daily: [] });
+  // Server response reconciled after the instant local IndexedDB render.
+  const [serverStats, setServerStats] = useState<StatsData | null>(null);
   const liveBooks = useLiveQuery(
     () => localDb.userBooks.toArray(),
     [],
     undefined as LocalUserBook[] | undefined,
   );
 
+  // Local calendar sessions from IndexedDB render immediately (0ms).
+  const windowFrom = useMemo(() => Date.now() - 90 * 24 * 3600 * 1000, []);
+  const localSessions = useLiveQuery(
+    () => localDb.readingSessions.where('started_at').aboveOrEqual(windowFrom).toArray(),
+    [windowFrom],
+    undefined,
+  );
+  const localStats = useMemo<StatsData | undefined>(() => {
+    if (!localSessions) return undefined;
+    const byDay = new Map<string, number>();
+    for (const s of localSessions) {
+      const day = localDayKey(s.started_at);
+      byDay.set(day, (byDay.get(day) ?? 0) + s.duration_seconds);
+    }
+    return {
+      total_seconds: localSessions.reduce((a, b) => a + b.duration_seconds, 0),
+      daily: Array.from(byDay.entries()).map(([day, seconds]) => ({ day, seconds })),
+    };
+  }, [localSessions]);
+
+  const stats = serverStats ?? localStats ?? EMPTY_STATS;
+
   useEffect(() => {
     async function load() {
       const now = Date.now();
       const from = now - 90 * 24 * 3600 * 1000;
+      const tzOffset = -new Date().getTimezoneOffset();
       try {
-        const res = await apiClient.request<StatsData>(`/api/stats/reading?from=${from}&to=${now}`);
-        setStats(res);
+        const res = await apiClient.request<StatsData>(
+          `/api/stats/reading?from=${from}&to=${now}&tz_offset=${tzOffset}`,
+        );
+        setServerStats(res);
       } catch {
-        const sessions = await localDb.readingSessions.where('started_at').aboveOrEqual(from).toArray();
-        const byDay = new Map<string, number>();
-        for (const s of sessions) {
-          const day = isoDateUTC(s.started_at);
-          byDay.set(day, (byDay.get(day) ?? 0) + s.duration_seconds);
-        }
-        const daily = Array.from(byDay.entries()).map(([day, seconds]) => ({ day, seconds }));
-        setStats({ total_seconds: sessions.reduce((a, b) => a + b.duration_seconds, 0), daily });
+        // Keep the instant local IndexedDB view as the offline fallback.
       }
     }
     void load();
@@ -54,13 +87,13 @@ export function StatsPage() {
 
   const dayMap = useMemo(() => new Map(stats.daily.map((d) => [d.day, d.seconds])), [stats.daily]);
 
-  // Build 91-day (13 weeks) trailing calendar cells
+  // Build 91-day (13 weeks) trailing local calendar cells
   const calendarDays = useMemo(() => {
     const today = new Date();
     const list: Array<{ day: string; seconds: number }> = [];
     for (let i = 90; i >= 0; i--) {
-      const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i));
-      const key = d.toISOString().slice(0, 10);
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+      const key = formatCalendarDay(d);
       list.push({ day: key, seconds: dayMap.get(key) ?? 0 });
     }
     return list;
@@ -124,7 +157,7 @@ export function StatsPage() {
 
       {/* 91-Day Terracotta Heatmap */}
       <section className="mb-6 rounded-2xl border border-stone-900/[0.08] bg-white p-5 shadow-2xs">
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-[#1C1917]">近 90 天阅读热力图</h2>
           <div className="flex items-center gap-1.5 text-[10px] text-stone-400">
             <span>少</span>
@@ -142,23 +175,25 @@ export function StatsPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-13 gap-1.5">
-          {calendarDays.map((d) => {
-            const intensity = d.seconds > 0 ? Math.min(1, d.seconds / 3600) : 0;
-            return (
-              <div
-                key={d.day}
-                title={`${d.day}: ${d.seconds > 0 ? formatReadTime(d.seconds) : '未阅读'}`}
-                className="aspect-square rounded-[4px] ring-1 ring-stone-900/[0.04]"
-                style={{
-                  backgroundColor:
-                    d.seconds === 0
-                      ? '#EFEAE0'
-                      : `rgba(166, 75, 42, ${0.24 + intensity * 0.76})`,
-                }}
-              />
-            );
-          })}
+        <div className="max-w-xl overflow-x-auto pb-1">
+          <div className="grid grid-flow-col grid-rows-7 gap-1.5">
+            {calendarDays.map((d) => {
+              const intensity = d.seconds > 0 ? Math.min(1, d.seconds / 3600) : 0;
+              return (
+                <div
+                  key={d.day}
+                  title={`${d.day}: ${d.seconds > 0 ? formatReadTime(d.seconds) : '未阅读'}`}
+                  className="h-3.5 w-3.5 rounded-[3px] ring-1 ring-stone-900/[0.04] sm:h-4 sm:w-4"
+                  style={{
+                    backgroundColor:
+                      d.seconds === 0
+                        ? '#EFEAE0'
+                        : `rgba(166, 75, 42, ${0.24 + intensity * 0.76})`,
+                  }}
+                />
+              );
+            })}
+          </div>
         </div>
       </section>
 

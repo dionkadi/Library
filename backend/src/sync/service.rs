@@ -415,9 +415,22 @@ impl SyncService {
         })
     }
 
-    pub async fn reading_stats(&self, user_id: &str, from_ms: i64, to_ms: i64) -> Result<ReadingStatsResponse, AppError> {
+    /// Aggregate reading sessions into local calendar days.
+    ///
+    /// `from_ms`/`to_ms` remain UTC Unix-ms bounds on `started_at` (unchanged),
+    /// while `tz_offset_minutes` (clamped to the real-world range `-840..=840`,
+    /// i.e. UTC-14:00..=UTC+14:00) shifts the day bucket boundary so streaks
+    /// follow the reader's local midnight.
+    pub async fn reading_stats(
+        &self,
+        user_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Result<ReadingStatsResponse, AppError> {
+        let tz_offset_seconds = i64::from(tz_offset_minutes.clamp(-840, 840)) * 60;
         let daily = sqlx::query_as::<_, DailyReadingBucket>(
-            "SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day,
+            "SELECT strftime('%Y-%m-%d', (started_at / 1000) + ?4, 'unixepoch') AS day,
                     SUM(duration_seconds) AS seconds
              FROM reading_sessions
              WHERE user_id = ?1 AND started_at >= ?2 AND started_at <= ?3
@@ -427,6 +440,7 @@ impl SyncService {
         .bind(user_id)
         .bind(from_ms)
         .bind(to_ms)
+        .bind(tz_offset_seconds)
         .fetch_all(&self.pools.read)
         .await?;
 

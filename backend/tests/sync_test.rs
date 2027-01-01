@@ -74,6 +74,6 @@ async fn push_pull_idempotent_annotations_lww_progress_and_reading_time() {
     assert_eq!(pulled.annotations.len(), 1);
     assert_eq!(pulled.reading_sessions.len(), 1);
 
-    let stats = svc.reading_stats(&user.id, now - 10_000, now + 300_000).await.unwrap();
+    let stats = svc.reading_stats(&user.id, now - 10_000, now + 300_000, 0).await.unwrap();
     assert_eq!(stats.total_seconds, 120);
 }

@@ -558,3 +558,80 @@ async fn retry_parse_bumps_sync_version() {
     assert_eq!(delta.user_books[0].book_id, book_id);
     assert_eq!(delta.user_books[0].parse_status, "pending");
 }
+
+#[tokio::test]
+async fn reading_stats_respects_timezone_offset() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let auth = AuthService::new(
+        pools.clone(),
+        "jwt-secret-key-with-at-least-32-chars".into(),
+        Some("boot".into()),
+    );
+    let user = auth
+        .bootstrap_admin("boot", "admin", "a@e.com", "Password123!")
+        .await
+        .unwrap();
+
+    // 2027-01-01T16:30:00Z == 2027-01-02 00:30 in UTC+8.
+    let started_at_ms: i64 = 1_798_821_000_000;
+    let now = now_ms();
+    let file_id = new_id();
+    let book_id = new_id();
+    sqlx::query(
+        "INSERT INTO book_files (id, sha256, format, size_bytes, storage_key, parse_status, created_at, updated_at)
+         VALUES (?1, 'tz', 'epub', 10, 'books/tz/tz.epub', 'ready', ?2, ?2)",
+    )
+    .bind(&file_id)
+    .bind(now)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO books (id, file_id, title, metadata_source, created_at, updated_at)
+         VALUES (?1, ?2, 'TZ Book', 'embedded', ?3, ?3)",
+    )
+    .bind(&book_id)
+    .bind(&file_id)
+    .bind(now)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reading_sessions
+         (id, user_id, book_id, device_id, started_at, ended_at, duration_seconds, start_percent, end_percent, sync_version, created_at)
+         VALUES (?1, ?2, ?3, 'dev-1', ?4, ?5, 300, 0.0, 0.1, 1, ?6)",
+    )
+    .bind(new_id())
+    .bind(&user.id)
+    .bind(&book_id)
+    .bind(started_at_ms)
+    .bind(started_at_ms + 300_000)
+    .bind(now)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+
+    let sync = SyncService::new(pools.clone());
+    let from = started_at_ms - 24 * 3600 * 1000;
+    let to = started_at_ms + 24 * 3600 * 1000;
+
+    let utc_plus_8 = sync.reading_stats(&user.id, from, to, 480).await.unwrap();
+    assert_eq!(utc_plus_8.total_seconds, 300);
+    assert_eq!(utc_plus_8.daily.len(), 1);
+    assert_eq!(utc_plus_8.daily[0].day, "2027-01-02");
+    assert_eq!(utc_plus_8.daily[0].seconds, 300);
+
+    let utc = sync.reading_stats(&user.id, from, to, 0).await.unwrap();
+    assert_eq!(utc.daily[0].day, "2027-01-01");
+
+    // Out-of-range offsets are clamped to -840..=840 (UTC-14..=UTC+14).
+    let clamped_high = sync.reading_stats(&user.id, from, to, 5000).await.unwrap();
+    let max_offset = sync.reading_stats(&user.id, from, to, 840).await.unwrap();
+    assert_eq!(clamped_high.daily[0].day, max_offset.daily[0].day);
+    assert_eq!(clamped_high.daily[0].day, "2027-01-02");
+
+    let clamped_low = sync.reading_stats(&user.id, from, to, -5000).await.unwrap();
+    let min_offset = sync.reading_stats(&user.id, from, to, -840).await.unwrap();
+    assert_eq!(clamped_low.daily[0].day, min_offset.daily[0].day);
+    assert_eq!(clamped_low.daily[0].day, "2027-01-01");
+}

@@ -24,6 +24,7 @@ struct PullQuery {
 struct StatsQuery {
     from: i64,
     to: i64,
+    tz_offset: Option<String>,
 }
 
 pub fn sync_router(state: Arc<SyncApiState>) -> Router {
@@ -58,5 +59,16 @@ async fn handle_stats(
     Query(q): Query<StatsQuery>,
 ) -> Result<Json<ReadingStatsResponse>, AppError> {
     let user = extract_bearer_user(&headers, &st.jwt_secret)?;
-    Ok(Json(st.sync.reading_stats(&user.user_id, q.from, q.to).await?))
+    let tz_offset_minutes = match q.tz_offset.as_deref() {
+        None => 0,
+        Some(raw) => raw
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| AppError::BadRequest("tz_offset 必须是整数（分钟）".into()))?,
+    };
+    Ok(Json(
+        st.sync
+            .reading_stats(&user.user_id, q.from, q.to, tz_offset_minutes)
+            .await?,
+    ))
 }
