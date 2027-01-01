@@ -22,7 +22,7 @@ export interface SyncTransport {
 }
 
 export class SyncEngine {
-  private syncing = false;
+  private inFlight: Promise<{ updatedBooks: LocalUserBook[] }> | null = null;
 
   constructor(private readonly transport: SyncTransport) {}
 
@@ -86,40 +86,44 @@ export class SyncEngine {
     });
   }
 
+  /** Coalesce concurrent sync requests onto a single in-flight round-trip. */
   async syncNow(): Promise<{ updatedBooks: LocalUserBook[] }> {
-    if (this.syncing) return { updatedBooks: [] };
-    this.syncing = true;
-    try {
-      const pending = await localDb.outbox.toArray();
-      if (pending.length > 0) {
-        const payload = {
-          progress: pending.filter((p) => p.kind === 'progress').map((p) => p.payload),
-          annotations: pending.filter((p) => p.kind === 'annotation').map((p) => p.payload),
-          shelves: pending.filter((p) => p.kind === 'shelf').map((p) => p.payload),
-          reading_sessions: pending.filter((p) => p.kind === 'reading_session').map((p) => p.payload),
-        };
-        await this.transport.push(payload);
-        await localDb.outbox.bulkDelete(pending.map((p) => p.id));
-      }
+    if (this.inFlight) return this.inFlight;
+    const run = this.doSync().finally(() => {
+      this.inFlight = null;
+    });
+    this.inFlight = run;
+    return run;
+  }
 
-      const cursorRow = await localDb.syncMeta.get('cursor');
-      const since = cursorRow ? Number(cursorRow.value) : 0;
-      const delta = await this.transport.pull(since);
-
-      await localDb.transaction(
-        'rw',
-        [localDb.userBooks, localDb.annotations, localDb.shelves, localDb.readingSessions, localDb.syncMeta],
-        async () => {
-          if (delta.user_books.length) await localDb.userBooks.bulkPut(delta.user_books);
-          if (delta.annotations.length) await localDb.annotations.bulkPut(delta.annotations);
-          if (delta.shelves.length) await localDb.shelves.bulkPut(delta.shelves);
-          if (delta.reading_sessions.length) await localDb.readingSessions.bulkPut(delta.reading_sessions);
-          await localDb.syncMeta.put({ key: 'cursor', value: String(delta.sync_version) });
-        },
-      );
-      return { updatedBooks: delta.user_books };
-    } finally {
-      this.syncing = false;
+  private async doSync(): Promise<{ updatedBooks: LocalUserBook[] }> {
+    const pending = await localDb.outbox.toArray();
+    if (pending.length > 0) {
+      const payload = {
+        progress: pending.filter((p) => p.kind === 'progress').map((p) => p.payload),
+        annotations: pending.filter((p) => p.kind === 'annotation').map((p) => p.payload),
+        shelves: pending.filter((p) => p.kind === 'shelf').map((p) => p.payload),
+        reading_sessions: pending.filter((p) => p.kind === 'reading_session').map((p) => p.payload),
+      };
+      await this.transport.push(payload);
+      await localDb.outbox.bulkDelete(pending.map((p) => p.id));
     }
+
+    const cursorRow = await localDb.syncMeta.get('cursor');
+    const since = cursorRow ? Number(cursorRow.value) : 0;
+    const delta = await this.transport.pull(since);
+
+    await localDb.transaction(
+      'rw',
+      [localDb.userBooks, localDb.annotations, localDb.shelves, localDb.readingSessions, localDb.syncMeta],
+      async () => {
+        if (delta.user_books.length) await localDb.userBooks.bulkPut(delta.user_books);
+        if (delta.annotations.length) await localDb.annotations.bulkPut(delta.annotations);
+        if (delta.shelves.length) await localDb.shelves.bulkPut(delta.shelves);
+        if (delta.reading_sessions.length) await localDb.readingSessions.bulkPut(delta.reading_sessions);
+        await localDb.syncMeta.put({ key: 'cursor', value: String(delta.sync_version) });
+      },
+    );
+    return { updatedBooks: delta.user_books };
   }
 }

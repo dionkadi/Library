@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { AuthPage } from './features/auth/AuthPage';
 import { BookshelfPage } from './features/shelf/BookshelfPage';
@@ -7,7 +7,7 @@ import { StatsPage } from './features/stats/StatsPage';
 import { AdminPage } from './features/admin/AdminPage';
 import { ReaderPage } from './features/reader/ReaderPage';
 import { apiClient } from './api/client';
-import { SyncEngine } from './sync/engine';
+import { syncEngine } from './sync/instance';
 import { localDb } from './sync/db';
 
 interface SessionUser {
@@ -16,30 +16,29 @@ interface SessionUser {
   role: string;
 }
 
-const syncEngine = new SyncEngine({
-  push: (payload) =>
-    apiClient.request('/api/sync/push', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  pull: (since) => apiClient.request(`/api/sync/pull?since=${since}`),
-});
-
 function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
   const navigate = useNavigate();
+  const syncingRef = useRef(false);
   const [syncing, setSyncing] = useState(false);
 
   const runSync = useCallback(async () => {
-    if (syncing) return;
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setSyncing(true);
     try {
       await syncEngine.syncNow();
+      // Poll again soon while any uploaded book is still being parsed
+      const books = await localDb.userBooks.toArray();
+      if (books.some((b) => !b.deleted_at && (b.parse_status === 'pending' || b.parse_status === 'uploading'))) {
+        window.setTimeout(() => void runSync(), 1500);
+      }
     } catch {
       // offline: local outbox will retry later
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
-  }, [syncing]);
+  }, []);
 
   useEffect(() => {
     void runSync();
@@ -79,6 +78,7 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
           )}
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-500">
+          {syncing && <span>同步中...</span>}
           <span>{user.username}</span>
           <button onClick={() => void logout()} className="text-slate-600 hover:text-rose-600">退出</button>
         </div>
@@ -98,6 +98,36 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
 
 export function App() {
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [restoring, setRestoring] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .restoreSession()
+      .then((session) => {
+        if (active && session) {
+          setUser({
+            id: session.user.id,
+            username: session.user.username,
+            role: session.user.role,
+          });
+        }
+      })
+      .finally(() => {
+        if (active) setRestoring(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (restoring) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-300">
+        正在恢复会话...
+      </div>
+    );
+  }
 
   return (
     <BrowserRouter>

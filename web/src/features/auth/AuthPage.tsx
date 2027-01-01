@@ -1,14 +1,10 @@
 import { useState, type FormEvent } from 'react';
-import { apiClient } from '../../api/client';
+import { apiClient, type AuthSession } from '../../api/client';
+import { syncEngine } from '../../sync/instance';
 
 type Tab = 'login' | 'bootstrap' | 'register';
 
-interface AuthSuccess {
-  access_token?: string;
-  user: { id: string; username: string; email: string; role: string };
-}
-
-export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSuccess['user']) => void }) {
+export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSession['user']) => void }) {
   const [tab, setTab] = useState<Tab>('login');
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [identifier, setIdentifier] = useState('');
@@ -19,13 +15,18 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSucc
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  function getDeviceMeta(): { device_id: string; device_name: string } {
-    let deviceId = localStorage.getItem('lib_device_id');
-    if (!deviceId) {
-      deviceId = crypto.randomUUID();
-      localStorage.setItem('lib_device_id', deviceId);
-    }
-    return { device_id: deviceId, device_name: navigator.userAgent.slice(0, 64) || 'Browser' };
+  async function getDeviceMeta(): Promise<{ device_id: string; device_name: string }> {
+    const device_id = await syncEngine.getOrCreateDeviceId();
+    return { device_id, device_name: navigator.userAgent.slice(0, 64) || 'Browser' };
+  }
+
+  async function loginByIdentifier(ident: string) {
+    const res = await apiClient.request<AuthSession>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier: ident, password, ...(await getDeviceMeta()) }),
+    });
+    apiClient.setAccessToken(res.access_token);
+    onAuthenticated(res.user);
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -38,31 +39,15 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSucc
           method: 'POST',
           body: JSON.stringify({ bootstrap_token: bootstrapToken, username, email, password }),
         });
-        // after bootstrap, log in automatically
-        const res = await apiClient.request<AuthSuccess>('/api/auth/login', {
-          method: 'POST',
-          body: JSON.stringify({ identifier: username, password, ...getDeviceMeta() }),
-        });
-        apiClient.setAccessToken(res.access_token ?? null);
-        onAuthenticated(res.user);
+        await loginByIdentifier(username);
       } else if (tab === 'register') {
         await apiClient.request('/api/auth/register', {
           method: 'POST',
           body: JSON.stringify({ invite_code: inviteCode, username, email, password }),
         });
-        const res = await apiClient.request<AuthSuccess>('/api/auth/login', {
-          method: 'POST',
-          body: JSON.stringify({ identifier: username, password, ...getDeviceMeta() }),
-        });
-        apiClient.setAccessToken(res.access_token ?? null);
-        onAuthenticated(res.user);
+        await loginByIdentifier(username);
       } else {
-        const res = await apiClient.request<AuthSuccess>('/api/auth/login', {
-          method: 'POST',
-          body: JSON.stringify({ identifier, password, ...getDeviceMeta() }),
-        });
-        apiClient.setAccessToken(res.access_token ?? null);
-        onAuthenticated(res.user);
+        await loginByIdentifier(identifier);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '认证失败');

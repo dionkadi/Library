@@ -2,18 +2,24 @@ use crate::auth::jwt::{verify_access_token, AuthUser};
 use crate::error::AppError;
 use axum::{
     extract::Request,
-    http::{header, HeaderValue},
+    http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Version},
     middleware::Next,
     response::Response,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+
+struct RateLimiterState {
+    buckets: HashMap<String, (u32, Instant)>,
+    last_cleanup: Instant,
+}
 
 pub struct RateLimiter {
     max_requests: u32,
     window: Duration,
-    buckets: Mutex<HashMap<String, (u32, Instant)>>,
+    state: Mutex<RateLimiterState>,
 }
 
 impl RateLimiter {
@@ -21,14 +27,23 @@ impl RateLimiter {
         Self {
             max_requests,
             window,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(RateLimiterState {
+                buckets: HashMap::new(),
+                last_cleanup: Instant::now(),
+            }),
         }
     }
 
     pub fn check(&self, key: &str) -> Result<(), AppError> {
-        let mut map = self.buckets.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        let entry = map.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(state.last_cleanup) >= self.window {
+            state
+                .buckets
+                .retain(|_, (_, started)| now.duration_since(*started) < self.window);
+            state.last_cleanup = now;
+        }
+        let entry = state.buckets.entry(key.to_string()).or_insert((0, now));
         if now.duration_since(entry.1) >= self.window {
             *entry = (1, now);
             return Ok(());
@@ -39,6 +54,21 @@ impl RateLimiter {
         entry.0 += 1;
         Ok(())
     }
+
+    pub fn active_keys(&self) -> usize {
+        self.state.lock().unwrap().buckets.len()
+    }
+}
+
+pub fn compression_predicate() -> impl Predicate + Clone {
+    DefaultPredicate::new()
+        .and(NotForContentType::const_new("application/epub+zip"))
+        .and(NotForContentType::const_new("application/pdf"))
+        .and(
+            |status: StatusCode, _version: Version, _headers: &HeaderMap, _extensions: &Extensions| {
+                status != StatusCode::PARTIAL_CONTENT
+            },
+        )
 }
 
 pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -50,13 +80,13 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-src 'self' blob:; connect-src 'self' https://*.r2.cloudflarestorage.com;",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; frame-src 'self' blob:; connect-src 'self' https://*.r2.cloudflarestorage.com;",
         ),
     );
     res
 }
 
-pub fn extract_bearer_user(req_headers: &axum::http::HeaderMap, jwt_secret: &str) -> Result<AuthUser, AppError> {
+pub fn extract_bearer_user(req_headers: &HeaderMap, jwt_secret: &str) -> Result<AuthUser, AppError> {
     let auth = req_headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

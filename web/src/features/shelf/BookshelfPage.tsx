@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { localDb, type LocalUserBook } from '../../sync/db';
-import { apiClient } from '../../api/client';
+import { apiClient, apiFetchBlob } from '../../api/client';
 import { opfsCache } from '../../sync/opfs';
 import { UploadModal } from '../upload/UploadModal';
 
@@ -13,6 +14,8 @@ const STATUS_LABELS: Record<string, string> = {
   archived: '归档',
 };
 
+const coverUrlCache = new Map<string, string>();
+
 function formatDuration(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
   const m = Math.floor(seconds / 60);
@@ -21,39 +24,77 @@ function formatDuration(seconds: number): string {
   return `${h}h ${m % 60}m`;
 }
 
+function BookCover({ book }: { book: LocalUserBook }) {
+  const [coverUrl, setCoverUrl] = useState<string | null>(() => coverUrlCache.get(book.book_id) ?? null);
+  const hasCover = book.parse_status === 'ready';
+
+  useEffect(() => {
+    if (!hasCover) return;
+    const cached = coverUrlCache.get(book.book_id);
+    if (cached) {
+      setCoverUrl(cached);
+      return;
+    }
+    let cancelled = false;
+    apiFetchBlob(`/api/books/${book.book_id}/cover`)
+      .then((blob) => {
+        if (cancelled) return;
+        const url = URL.createObjectURL(blob);
+        coverUrlCache.set(book.book_id, url);
+        setCoverUrl(url);
+      })
+      .catch(() => {
+        // no cover available: keep placeholder
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book.book_id, hasCover]);
+
+  if (coverUrl) {
+    return (
+      <img
+        src={coverUrl}
+        alt={book.custom_title || book.title}
+        loading="lazy"
+        className="aspect-[2/3] w-full rounded-lg bg-slate-200 object-cover"
+      />
+    );
+  }
+  return (
+    <div className="aspect-[2/3] w-full overflow-hidden rounded-lg bg-slate-200 flex items-center justify-center text-slate-400 text-xs">
+      {book.format.toUpperCase()}
+    </div>
+  );
+}
+
 export function BookshelfPage({ onSync }: { onSync?: () => void }) {
-  const [books, setBooks] = useState<LocalUserBook[]>([]);
+  const liveBooks = useLiveQuery(() => localDb.userBooks.toArray(), [], undefined as LocalUserBook[] | undefined);
+  const [searchIds, setSearchIds] = useState<Set<string> | null>(null);
   const [filter, setFilter] = useState<string>('all');
   const [query, setQuery] = useState('');
   const [showUpload, setShowUpload] = useState(false);
 
-  async function load() {
-    const all = await localDb.userBooks.toArray();
-    setBooks(all.filter((b) => !b.deleted_at));
-  }
-
-  useEffect(() => {
-    void load();
-  }, []);
+  const books = (liveBooks ?? []).filter((b) => !b.deleted_at);
 
   async function handleSearch() {
     if (!query.trim()) {
-      await load();
+      setSearchIds(null);
       return;
     }
     try {
       const res = await apiClient.request<{ books: Array<{ book_id: string }> }>(
         `/api/search?q=${encodeURIComponent(query)}&scope=books`,
       );
-      const ids = new Set(res.books.map((b) => b.book_id));
-      const all = await localDb.userBooks.toArray();
-      setBooks(all.filter((b) => !b.deleted_at && ids.has(b.book_id)));
+      setSearchIds(new Set(res.books.map((b) => b.book_id)));
     } catch {
-      await load();
+      setSearchIds(null);
     }
   }
 
-  const visible = books.filter((b) => (filter === 'all' ? true : b.shelf_status === filter));
+  const visible = books
+    .filter((b) => (searchIds ? searchIds.has(b.book_id) : true))
+    .filter((b) => (filter === 'all' ? true : b.shelf_status === filter));
 
   return (
     <div data-testid="bookshelf-root" className="min-h-screen bg-slate-50 p-4 sm:p-6">
@@ -121,9 +162,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
             return (
               <div key={book.book_id} className="group relative rounded-xl bg-white p-3 shadow-sm ring-1 ring-slate-200">
                 <Link to={`/read/${book.book_id}`} className="block">
-                  <div className="aspect-[2/3] w-full overflow-hidden rounded-lg bg-slate-200 flex items-center justify-center text-slate-400 text-xs">
-                    {book.format.toUpperCase()}
-                  </div>
+                  <BookCover book={book} />
                   <h3 className="mt-2 line-clamp-2 text-sm font-semibold text-slate-900">
                     {book.custom_title || book.title}
                   </h3>
@@ -162,7 +201,6 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
         <UploadModal
           onClose={() => setShowUpload(false)}
           onUploaded={() => {
-            void load();
             onSync?.();
           }}
         />

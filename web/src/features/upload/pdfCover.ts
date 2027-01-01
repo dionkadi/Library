@@ -1,7 +1,9 @@
 import * as pdfjsLib from 'pdfjs-dist';
+import { configurePdfWorker } from '../../engine/pdfjsSetup';
 
 export async function renderPdfCover(file: File): Promise<Blob | null> {
   try {
+    configurePdfWorker();
     const data = await file.arrayBuffer();
     const loadingTask = pdfjsLib.getDocument({ data });
     const pdf = await loadingTask.promise;
@@ -13,7 +15,10 @@ export async function renderPdfCover(file: File): Promise<Blob | null> {
     canvas.width = Math.max(1, Math.round(viewport.width));
     canvas.height = Math.max(1, Math.round(viewport.height));
     const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    if (!ctx) {
+      await loadingTask.destroy();
+      return null;
+    }
     await page.render({ canvas, canvasContext: ctx, viewport }).promise;
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82));
     await loadingTask.destroy();

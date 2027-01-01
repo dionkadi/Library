@@ -1,5 +1,18 @@
 let accessToken: string | null = null;
-let refreshPromise: Promise<string | null> | null = null;
+let refreshPromise: Promise<AuthSession | null> | null = null;
+
+export interface SessionUser {
+  id: string;
+  username: string;
+  email: string;
+  role: string;
+}
+
+export interface AuthSession {
+  access_token: string;
+  refresh_token?: string;
+  user: SessionUser;
+}
 
 export function setAccessToken(token: string | null) {
   accessToken = token;
@@ -9,7 +22,7 @@ export function getAccessToken(): string | null {
   return accessToken;
 }
 
-async function refreshAccessToken(): Promise<string | null> {
+async function refreshSession(): Promise<AuthSession | null> {
   if (!refreshPromise) {
     refreshPromise = fetch('/api/auth/refresh', {
       method: 'POST',
@@ -17,9 +30,9 @@ async function refreshAccessToken(): Promise<string | null> {
     })
       .then(async (res) => {
         if (!res.ok) return null;
-        const data = (await res.json()) as { access_token: string };
+        const data = (await res.json()) as AuthSession;
         accessToken = data.access_token;
-        return accessToken;
+        return data;
       })
       .catch(() => null)
       .finally(() => {
@@ -27,6 +40,11 @@ async function refreshAccessToken(): Promise<string | null> {
       });
   }
   return refreshPromise;
+}
+
+/** Restore session on page refresh using the HttpOnly refresh cookie. */
+export async function restoreSession(): Promise<AuthSession | null> {
+  return refreshSession();
 }
 
 export interface ApiErrorBody {
@@ -44,11 +62,15 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest<T>(path: string, init: RequestInit = {}, allowRetry = true): Promise<T> {
-  const headers = new Headers(init.headers);
+function applyAuthHeaders(headers: Headers) {
   if (accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${accessToken}`);
   }
+}
+
+export async function apiRequest<T>(path: string, init: RequestInit = {}, allowRetry = true): Promise<T> {
+  const headers = new Headers(init.headers);
+  applyAuthHeaders(headers);
   if (init.body && !(init.body instanceof Blob) && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -56,7 +78,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}, allowR
   const res = await fetch(path, { ...init, headers, credentials: 'same-origin' });
 
   if (res.status === 401 && allowRetry && !path.startsWith('/api/auth/')) {
-    const refreshed = await refreshAccessToken();
+    const refreshed = await refreshSession();
     if (refreshed) {
       return apiRequest<T>(path, init, false);
     }
@@ -81,8 +103,29 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}, allowR
   return (await res.json()) as T;
 }
 
+/** Fetch a binary resource (e.g. private book cover) with bearer auth + auto refresh. */
+export async function apiFetchBlob(path: string, allowRetry = true): Promise<Blob> {
+  const headers = new Headers();
+  applyAuthHeaders(headers);
+  const res = await fetch(path, { headers, credentials: 'same-origin' });
+
+  if (res.status === 401 && allowRetry) {
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      return apiFetchBlob(path, false);
+    }
+  }
+
+  if (!res.ok) {
+    throw new ApiError(res.status, 'HTTP_ERROR', `Request failed with status ${res.status}`);
+  }
+  return await res.blob();
+}
+
 export const apiClient = {
   setAccessToken,
   getAccessToken,
+  restoreSession,
   request: apiRequest,
+  fetchBlob: apiFetchBlob,
 };

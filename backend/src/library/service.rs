@@ -1,4 +1,4 @@
-use crate::db::{new_id, now_ms, DbPools};
+use crate::db::{bump_book_sync_versions, new_id, now_ms, DbPools};
 use crate::error::AppError;
 use crate::jobs::JobRunner;
 use crate::storage::{PresignedUrl, Storage};
@@ -353,6 +353,8 @@ impl LibraryService {
             .bind(book_id)
             .execute(&mut *tx)
             .await?;
+
+            bump_book_sync_versions(&mut tx, book_id, now).await?;
         }
 
         tx.commit().await?;

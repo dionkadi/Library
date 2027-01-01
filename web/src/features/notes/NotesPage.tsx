@@ -1,17 +1,6 @@
 import { useEffect, useState } from 'react';
 import { localDb, type LocalAnnotation } from '../../sync/db';
-import { SyncEngine, type SyncTransport } from '../../sync/engine';
-import { apiClient } from '../../api/client';
-
-const transport: SyncTransport = {
-  push: (payload) =>
-    apiClient.request<{ sync_version: number }>('/api/sync/push', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  pull: (since: number) => apiClient.request(`/api/sync/pull?since=${since}`),
-};
-const engine = new SyncEngine(transport);
+import { syncEngine } from '../../sync/instance';
 
 export function NotesPage() {
   const [notes, setNotes] = useState<LocalAnnotation[]>([]);
@@ -33,9 +22,9 @@ export function NotesPage() {
       note_markdown: markdown,
       updated_at: Date.now(),
     };
-    await engine.enqueueAnnotation(updated);
+    await syncEngine.enqueueAnnotation(updated);
     await load();
-    void engine.syncNow();
+    void syncEngine.syncNow();
   }
 
   const visible = notes.filter((n) => {

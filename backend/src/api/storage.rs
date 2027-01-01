@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use http_range_header::parse_range_header;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio_util::io::ReaderStream;
 
 pub fn local_storage_router(local: Arc<LocalDiskStorage>) -> Router {
     Router::new()
@@ -90,10 +91,7 @@ async fn handle_get(
         file.seek(SeekFrom::Start(start))
             .await
             .map_err(|e| AppError::Internal(format!("seek: {e}")))?;
-        let mut buf = vec![0u8; len as usize];
-        file.read_exact(&mut buf)
-            .await
-            .map_err(|e| AppError::Internal(format!("read range: {e}")))?;
+        let body = Body::from_stream(ReaderStream::with_capacity(file.take(len), 64 * 1024));
 
         return Ok((
             StatusCode::PARTIAL_CONTENT,
@@ -103,14 +101,12 @@ async fn handle_get(
                 (header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_len}")),
                 (header::CONTENT_LENGTH, len.to_string()),
             ],
-            buf,
+            body,
         )
             .into_response());
     }
 
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|e| AppError::Internal(format!("read file: {e}")))?;
+    let body = Body::from_stream(ReaderStream::with_capacity(file, 64 * 1024));
     Ok((
         StatusCode::OK,
         [
@@ -118,7 +114,7 @@ async fn handle_get(
             (header::ACCEPT_RANGES, "bytes".to_string()),
             (header::CONTENT_LENGTH, file_len.to_string()),
         ],
-        data,
+        body,
     )
         .into_response())
 }

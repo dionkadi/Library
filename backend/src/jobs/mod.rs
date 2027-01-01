@@ -1,4 +1,4 @@
-use crate::db::{new_id, now_ms, DbPools};
+use crate::db::{bump_book_sync_versions, new_id, now_ms, DbPools};
 use crate::error::AppError;
 use crate::parser::parse_book_file;
 use crate::storage::Storage;
@@ -45,6 +45,9 @@ impl JobRunner {
     pub fn spawn_background(self: Arc<Self>) {
         let worker = self.clone();
         tokio::spawn(async move {
+            if let Err(e) = worker.reset_stale_running().await {
+                tracing::error!(error = %e, "failed to reset stale running jobs");
+            }
             loop {
                 match worker.run_once().await {
                     Ok(true) => continue,
@@ -74,6 +77,16 @@ impl JobRunner {
                 }
             }
         });
+    }
+
+    pub async fn reset_stale_running(&self) -> Result<u64, AppError> {
+        let res = sqlx::query(
+            "UPDATE jobs SET status = 'queued', updated_at = ?1 WHERE status = 'running'",
+        )
+        .bind(now_ms())
+        .execute(&self.pools.write)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn enqueue_parse(&self, file_id: &str, fallback_title: &str) -> Result<(), AppError> {
@@ -160,14 +173,24 @@ impl JobRunner {
 
                 if next_status == "failed" {
                     if let Ok(p) = serde_json::from_str::<ParseBookPayload>(&payload_json) {
-                        let _ = sqlx::query(
+                        let mut tx = self.pools.write.begin().await?;
+                        sqlx::query(
                             "UPDATE book_files SET parse_status = 'failed', parse_error = ?1, updated_at = ?2 WHERE id = ?3",
                         )
                         .bind(&err_msg)
                         .bind(done_now)
                         .bind(&p.file_id)
-                        .execute(&self.pools.write)
-                        .await;
+                        .execute(&mut *tx)
+                        .await?;
+                        let book_id: Option<String> =
+                            sqlx::query_scalar("SELECT id FROM books WHERE file_id = ?1")
+                                .bind(&p.file_id)
+                                .fetch_optional(&mut *tx)
+                                .await?;
+                        if let Some(book_id) = book_id {
+                            bump_book_sync_versions(&mut tx, &book_id, done_now).await?;
+                        }
+                        tx.commit().await?;
                     }
                 }
             }
@@ -237,6 +260,14 @@ impl JobRunner {
         .bind(&payload.file_id)
         .execute(&mut *tx)
         .await?;
+
+        let book_id: Option<String> = sqlx::query_scalar("SELECT id FROM books WHERE file_id = ?1")
+            .bind(&payload.file_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(book_id) = book_id {
+            bump_book_sync_versions(&mut tx, &book_id, now).await?;
+        }
 
         tx.commit().await?;
         Ok(())

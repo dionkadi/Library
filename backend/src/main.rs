@@ -8,7 +8,7 @@ use personal_library::{
     api::{
         auth::{auth_router, AuthApiState},
         library::{library_router, LibraryApiState},
-        middleware::{security_headers_middleware, RateLimiter},
+        middleware::{compression_predicate, security_headers_middleware, RateLimiter},
         static_assets::serve_spa,
         storage::local_storage_router,
         sync::{sync_router, SyncApiState},
@@ -90,7 +90,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let app = app
         .fallback(serve_spa)
         .layer(middleware::from_fn(security_headers_middleware))
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(compression_predicate()))
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;

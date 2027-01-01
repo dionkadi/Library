@@ -88,3 +88,43 @@ pub fn now_ms() -> i64 {
 pub fn new_id() -> String {
     Uuid::now_v7().to_string()
 }
+
+/// Bump `sync_counters.current_version` for every user owning this book and mark
+/// their `user_books` row with the new version so the next delta pull returns it.
+pub async fn bump_book_sync_versions(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    book_id: &str,
+    now: i64,
+) -> Result<(), AppError> {
+    let user_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT user_id FROM user_books WHERE book_id = ?1 AND deleted_at IS NULL",
+    )
+    .bind(book_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for user_id in user_ids {
+        sqlx::query(
+            "INSERT INTO sync_counters (user_id, current_version) VALUES (?1, 1)
+             ON CONFLICT(user_id) DO UPDATE SET current_version = current_version + 1",
+        )
+        .bind(&user_id)
+        .execute(&mut **tx)
+        .await?;
+        let ver: i64 = sqlx::query_scalar("SELECT current_version FROM sync_counters WHERE user_id = ?1")
+            .bind(&user_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE user_books SET sync_version = ?1, updated_at = ?2
+             WHERE user_id = ?3 AND book_id = ?4",
+        )
+        .bind(ver)
+        .bind(now)
+        .bind(&user_id)
+        .bind(book_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}

@@ -10,6 +10,7 @@ import { PdfReaderAdapter } from '../../engine/pdfAdapter';
 import type { Anchor, ReaderEngine, ReaderSelectionEvent } from '../../engine/types';
 import { SelectionPopover } from './SelectionPopover';
 import { SyncBanner } from './SyncBanner';
+import { buildKeepaliveProgressPayload } from './keepalive';
 import { v7 as uuidv7 } from 'uuid';
 
 export function ReaderPage({
@@ -26,6 +27,8 @@ export function ReaderPage({
   const progressTimerRef = useRef<number | null>(null);
   const latestAnchorRef = useRef<Anchor | null>(null);
   const latestPercentRef = useRef(0);
+  const deviceIdRef = useRef<string>('');
+  const annotationsRef = useRef<Array<{ id: string; anchor: Anchor; color: string; quote: string; prefix: string; suffix: string }>>([]);
   const [selection, setSelection] = useState<ReaderSelectionEvent | null>(null);
   const [syncNotice, setSyncNotice] = useState<{ message: string; anchor: Anchor } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -63,6 +66,7 @@ export function ReaderPage({
         engineRef.current = adapter;
 
         const deviceId = await syncEngine.getOrCreateDeviceId();
+        deviceIdRef.current = deviceId;
         const tracker = new ReadingSessionTracker(bookId, deviceId, userBook.progress_percent, (session) => {
           void syncEngine.enqueueReadingSession({
             id: session.id,
@@ -112,6 +116,29 @@ export function ReaderPage({
         if (initialAnchor) {
           await adapter.goTo(initialAnchor);
         }
+
+        // Load existing annotations for this book and render them
+        const localAnnotations = (await localDb.annotations.where('book_id').equals(bookId).toArray())
+          .filter((a) => !a.deleted_at)
+          .map((a) => {
+            let anchor: Anchor = { type: 'epub-cfi', cfi: '', percentage: 0 };
+            try {
+              anchor = JSON.parse(a.anchor_json) as Anchor;
+            } catch {
+              // keep safe default
+            }
+            return {
+              id: a.id,
+              anchor,
+              color: a.color,
+              quote: a.quote_text,
+              prefix: a.context_prefix,
+              suffix: a.context_suffix,
+            };
+          });
+        annotationsRef.current = localAnnotations;
+        adapter.renderAnnotations(annotationsRef.current);
+
         setLoading(false);
 
         // Cross-device sync banner if last read on another device
@@ -143,17 +170,14 @@ export function ReaderPage({
       if (!bookId) return;
       trackerRef.current?.flush(latestPercentRef.current);
       const anchor = latestAnchorRef.current;
-      if (anchor) {
-        const payload = {
-          progress: [
-            {
-              book_id: bookId,
-              progress_anchor_json: JSON.stringify(anchor),
-              progress_percent: latestPercentRef.current,
-              last_read_at: Date.now(),
-            },
-          ],
-        };
+      const deviceId = deviceIdRef.current;
+      if (anchor && deviceId) {
+        const payload = buildKeepaliveProgressPayload(
+          bookId,
+          anchor,
+          latestPercentRef.current,
+          deviceId,
+        );
         try {
           void fetch('/api/sync/push', {
             method: 'POST',
@@ -206,6 +230,19 @@ export function ReaderPage({
       updated_at: Date.now(),
       deleted_at: null,
     });
+    const next = [
+      ...annotationsRef.current,
+      {
+        id,
+        anchor: selection.anchor,
+        color,
+        quote: selection.quote,
+        prefix: selection.prefix,
+        suffix: selection.suffix,
+      },
+    ];
+    annotationsRef.current = next;
+    engineRef.current?.renderAnnotations(next);
     setSelection(null);
     void runSync();
   }
@@ -216,7 +253,7 @@ export function ReaderPage({
       {error && <div className="p-6 text-sm text-rose-600">{error}</div>}
       <div ref={mountRef} className="h-full w-full" />
       {selection && bookId && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2">
+        <div className="absolute bottom-6 left-1/2 z-50 -translate-x-1/2">
           <SelectionPopover
             bookId={bookId}
             quote={selection.quote}

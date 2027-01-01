@@ -1,0 +1,241 @@
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use personal_library::api::middleware::RateLimiter;
+use personal_library::api::storage::local_storage_router;
+use personal_library::auth::service::AuthService;
+use personal_library::db::{new_id, now_ms, DbPools};
+use personal_library::jobs::JobRunner;
+use personal_library::library::service::{LibraryService, UploadInitInput};
+use personal_library::storage::{local::LocalDiskStorage, Storage};
+use personal_library::sync::service::SyncService;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+use zip::write::SimpleFileOptions;
+
+fn make_epub_bytes(title: &str) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut cursor);
+    let opts = SimpleFileOptions::default();
+    zip.start_file("META-INF/container.xml", opts).unwrap();
+    zip.write_all(br#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#).unwrap();
+    zip.start_file("content.opf", opts).unwrap();
+    zip.write_all(format!(r#"<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title></metadata></package>"#).as_bytes()).unwrap();
+    zip.finish().unwrap();
+    cursor.into_inner()
+}
+
+#[tokio::test]
+async fn parse_completion_and_shared_metadata_update_bump_sync_for_owners() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "secret-key-32-bytes-long-for-tests".into(),
+    ));
+    let auth = AuthService::new(
+        pools.clone(),
+        "jwt-secret-key-with-at-least-32-chars".into(),
+        Some("boot".into()),
+    );
+    let admin = auth.bootstrap_admin("boot", "admin", "a@e.com", "Password123!").await.unwrap();
+    let inv = auth.create_invitation(&admin.id, "member", 24).await.unwrap();
+    let alice = auth.register_with_invite(&inv, "alice", "alice@e.com", "Password123!").await.unwrap();
+
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage.clone()));
+    let lib = LibraryService::new(
+        pools.clone(),
+        storage.clone(),
+        jobs.clone(),
+        200 * 1024 * 1024,
+        500 * 1024 * 1024,
+    );
+    let sync = SyncService::new(pools.clone());
+
+    let epub = make_epub_bytes("Real Parsed Title");
+    let sha = hex::encode(Sha256::digest(&epub));
+    let init = lib
+        .upload_init(
+            &admin.id,
+            UploadInitInput {
+                sha256: sha.clone(),
+                format: "epub".into(),
+                size_bytes: epub.len() as u64,
+                filename: "draft.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let storage_key = format!("books/{}/{}.epub", &sha[..2], sha);
+    storage
+        .put_bytes(&storage_key, epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    let book_id = lib.upload_complete(&admin.id, &init.file_id, "draft.epub").await.unwrap();
+
+    // Cursor captured right after upload_complete (parse still pending)
+    let before_parse = sync.pull(&admin.id, 0).await.unwrap();
+    let before_ver = before_parse.sync_version;
+    assert_eq!(before_parse.user_books[0].parse_status, "pending");
+
+    // Parse worker finishes -> must bump sync_version so delta pull sees ready + real title
+    assert!(jobs.run_once().await.unwrap());
+    let delta = sync.pull(&admin.id, before_ver).await.unwrap();
+    assert_eq!(delta.user_books.len(), 1);
+    assert_eq!(delta.user_books[0].parse_status, "ready");
+    assert_eq!(delta.user_books[0].title, "Real Parsed Title");
+
+    // Second user joins via SHA-256 dedup
+    let dedup = lib
+        .upload_init(
+            &alice.id,
+            UploadInitInput {
+                sha256: sha.clone(),
+                format: "epub".into(),
+                size_bytes: epub.len() as u64,
+                filename: "copy.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(dedup.deduplicated);
+
+    let alice_ver_before = sync.pull(&alice.id, 0).await.unwrap().sync_version;
+
+    // Admin edits shared metadata -> both owners get bumped and see new title
+    lib.update_book(
+        &admin.id,
+        "admin",
+        &book_id,
+        None,
+        None,
+        Some("Edited Shared Title".into()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let admin_delta = sync.pull(&admin.id, before_ver).await.unwrap();
+    assert!(admin_delta
+        .user_books
+        .iter()
+        .any(|b| b.book_id == book_id && b.title == "Edited Shared Title"));
+    let alice_delta = sync.pull(&alice.id, alice_ver_before).await.unwrap();
+    assert_eq!(alice_delta.user_books.len(), 1);
+    assert_eq!(alice_delta.user_books[0].title, "Edited Shared Title");
+}
+
+#[tokio::test]
+async fn stale_running_jobs_are_reset_to_queued() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "secret-key-32-bytes-long-for-tests".into(),
+    ));
+    let jobs = JobRunner::new(pools.clone(), storage);
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO jobs (id, job_type, payload_json, status, attempts, max_attempts, run_after, created_at, updated_at)
+         VALUES (?1, 'parse_book', '{}', 'running', 1, 3, ?2, ?2, ?2)",
+    )
+    .bind(new_id())
+    .bind(now)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+
+    let reset = jobs.reset_stale_running().await.unwrap();
+    assert_eq!(reset, 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM jobs LIMIT 1")
+        .fetch_one(&pools.read)
+        .await
+        .unwrap();
+    assert_eq!(status, "queued");
+}
+
+#[tokio::test]
+async fn local_storage_full_get_streams_entire_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "super-secret-hmac-key-at-least-32-bytes".into(),
+    ));
+    let app = local_storage_router(local.clone());
+
+    let payload = vec![b'x'; 200 * 1024];
+    local
+        .put_bytes("books/ab/big.pdf", payload.clone(), "application/pdf")
+        .await
+        .unwrap();
+    let signed = local
+        .presign_get("books/ab/big.pdf", Duration::from_secs(60), None)
+        .await
+        .unwrap();
+    let path = signed.url.strip_prefix("http://test.local").unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+        &payload.len().to_string()
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.len(), payload.len());
+    assert_eq!(&body[..], &payload[..]);
+}
+
+#[test]
+fn rate_limiter_prunes_expired_buckets() {
+    let limiter = RateLimiter::new(2, Duration::from_millis(30));
+    assert!(limiter.check("1.2.3.4").is_ok());
+    assert!(limiter.check("5.6.7.8").is_ok());
+    assert_eq!(limiter.active_keys(), 2);
+    std::thread::sleep(Duration::from_millis(40));
+    // Trigger cleanup by checking a fresh key after the window elapsed
+    assert!(limiter.check("9.9.9.9").is_ok());
+    assert_eq!(limiter.active_keys(), 1);
+}
+
+#[test]
+fn compression_predicate_skips_partial_and_binary_book_types() {
+    use personal_library::api::middleware::compression_predicate;
+    use tower_http::compression::predicate::Predicate;
+
+    let pred = compression_predicate();
+    let payload = "0123456789012345678901234567890123456789";
+
+    let mut partial = axum::http::Response::new(payload.to_string());
+    *partial.status_mut() = StatusCode::PARTIAL_CONTENT;
+    partial
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/pdf".parse().unwrap());
+    assert!(!pred.should_compress(&partial));
+
+    let mut epub = axum::http::Response::new(payload.to_string());
+    epub.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/epub+zip".parse().unwrap());
+    assert!(!pred.should_compress(&epub));
+
+    let mut json = axum::http::Response::new(payload.to_string());
+    json.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    assert!(pred.should_compress(&json));
+}
