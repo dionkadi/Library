@@ -1,16 +1,15 @@
 import { useEffect, useState } from 'react';
 import { localDb, type LocalAnnotation } from '../../sync/db';
-import { SyncEngine } from '../../sync/engine';
+import { SyncEngine, type SyncTransport } from '../../sync/engine';
 import { apiClient } from '../../api/client';
 
-const transport = {
-  push: (payload: Record<string, unknown>) =>
+const transport: SyncTransport = {
+  push: (payload) =>
     apiClient.request<{ sync_version: number }>('/api/sync/push', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  pull: (since: number) =>
-    apiClient.request(`/api/sync/pull?since=${since}`),
+  pull: (since: number) => apiClient.request(`/api/sync/pull?since=${since}`),
 };
 const engine = new SyncEngine(transport);
 
