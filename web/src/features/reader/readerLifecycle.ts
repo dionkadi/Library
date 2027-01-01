@@ -15,6 +15,19 @@ export interface ProgressSyncEngineLike {
 const REMOTE_SYNC_EPSILON = 0.005;
 
 /**
+ * Promote `'unread'` (or unset) books to `'reading'` once reading progress is
+ * recorded, while preserving explicit `'finished'` or `'archived'` statuses.
+ */
+export function resolveReadingShelfStatus(
+  current: string | null | undefined,
+): 'reading' | 'finished' | 'archived' {
+  if (current === 'finished' || current === 'archived') {
+    return current;
+  }
+  return 'reading';
+}
+
+/**
  * Fire-and-forget progress flush for unmount cleanup. The returned promise
  * resolves only after both enqueue and sync settle; it never rejects so callers
  * can safely `void` it from unmount cleanup.
@@ -34,7 +47,7 @@ export async function flushPendingProgress(
     await Promise.resolve(
       syncEngine.enqueueProgress({
         book_id: bookId,
-        shelf_status: shelfStatus ?? 'reading',
+        shelf_status: resolveReadingShelfStatus(shelfStatus),
         progress_anchor_json: JSON.stringify(anchor),
         progress_percent: percent,
         last_read_at: Date.now(),

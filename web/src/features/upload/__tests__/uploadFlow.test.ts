@@ -6,6 +6,7 @@ import {
   runUploadQueue,
   type UploadXhr,
 } from '../uploadWorkflow';
+import { taskProgressScaleX } from '../UploadModal';
 
 describe('executeUploadWorkflow', () => {
   it('skips PUT when backend reports SHA-256 deduplication', async () => {
@@ -321,5 +322,16 @@ describe('runUploadQueue', () => {
 
     expect(visited).toEqual(['a']);
     expect(result).toEqual({ completed: 1, stopped: true });
+  });
+
+  it('taskProgressScaleX emits valid CSS scaleX(<number>) without division syntax', () => {
+    expect(taskProgressScaleX('uploading', 45)).toBe('scaleX(0.45)');
+    expect(taskProgressScaleX('hashing', 0)).toBe('scaleX(0)');
+    expect(taskProgressScaleX('done', 10)).toBe('scaleX(1)');
+    expect(taskProgressScaleX('error', 20)).toBe('scaleX(1)');
+    expect(taskProgressScaleX('cancelled', 50)).toBe('scaleX(1)');
+    expect(taskProgressScaleX('uploading', 150)).toBe('scaleX(1)');
+    expect(taskProgressScaleX('uploading', -10)).toBe('scaleX(0)');
+    expect(taskProgressScaleX('uploading', 45)).not.toContain('/');
   });
 });

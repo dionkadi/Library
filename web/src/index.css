@@ -83,6 +83,15 @@ blockquote a,
   transform: scale(0.97);
 }
 
+/* High-frequency nav tabs: crisp tactile scale without slow bg/color crossfade */
+.pressable-snap {
+  transition: transform 120ms var(--ease-out);
+}
+
+.pressable-snap:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 /* Book Card Paper Elevation & Pointer-Gated Hover */
 .book-cover-frame {
   position: relative;
@@ -354,6 +363,7 @@ blockquote a,
 /* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
   .pressable:active:not(:disabled),
+  .pressable-snap:active:not(:disabled),
   .book-card:hover .book-cover-frame {
     transform: none;
   }

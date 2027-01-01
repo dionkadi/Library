@@ -240,7 +240,7 @@ impl SyncService {
                 "UPDATE user_books
                  SET progress_anchor_json = ?1,
                      progress_percent = ?2,
-                     shelf_status = COALESCE(?3, shelf_status),
+                     shelf_status = COALESCE(?3, CASE WHEN shelf_status = 'unread' THEN 'reading' ELSE shelf_status END),
                      last_device_id = ?4,
                      last_read_at = ?5,
                      sync_version = ?6,

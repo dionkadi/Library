@@ -97,6 +97,20 @@ test.describe('Personal Library Multi-Device Sync Smoke', () => {
         .toContain('第一章：纸页与光影');
 
       expect(downloads).toEqual([]);
+
+      // Turning a page and immediately returning to the bookshelf must promote
+      // the book from 'unread' to 'reading', persist progress on unmount, and
+      // surface the Continue Reading hero card (including after reload).
+      await pageB.keyboard.press('ArrowRight');
+      await pageB.waitForTimeout(250);
+      await pageB.getByRole('link', { name: '返回书架' }).click();
+      await expect(pageB.getByTestId('bookshelf-root')).toBeVisible({ timeout: 10_000 });
+      await expect(pageB.getByTestId('continue-reading-hero')).toBeVisible({ timeout: 10_000 });
+      await expect(pageB.getByTestId('continue-reading-hero')).toContainText(SYNC_BOOK_TITLE);
+
+      await pageB.reload();
+      await expect(pageB.getByTestId('continue-reading-hero')).toBeVisible({ timeout: 10_000 });
+      await expect(pageB.getByTestId('continue-reading-hero')).toContainText(SYNC_BOOK_TITLE);
     } finally {
       await deviceB.close();
     }

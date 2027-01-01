@@ -172,11 +172,12 @@ export const ReaderHeader = memo(function ReaderHeader({
                     value={jumpValue}
                     onChange={(e) => setJumpValue(e.target.value)}
                     aria-label={`输入页码（1-${pdfPageCount}）`}
-                    className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-xs tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-[#A64B2A]/40"
+                    className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-xs font-medium tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-[#A64B2A]/40"
                     style={{
-                      backgroundColor: theme.panelSurface,
-                      borderColor: theme.panelBorder,
-                      color: theme.text,
+                      colorScheme: theme.isDark ? 'dark' : 'light',
+                      backgroundColor: theme.isDark ? '#11151C' : theme.panelSurface,
+                      borderColor: theme.isDark ? 'rgba(255, 255, 255, 0.24)' : theme.panelBorder,
+                      color: theme.isDark ? '#F8FAFC' : theme.text,
                     }}
                   />
                   <button

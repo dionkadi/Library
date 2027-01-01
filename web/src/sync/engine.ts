@@ -71,12 +71,21 @@ export class SyncEngine {
     last_read_at: number;
   }) {
     const device_id = await this.getOrCreateDeviceId();
-    await localDb.userBooks.update(input.book_id, {
+    const localPatch: Partial<LocalUserBook> = {
       progress_anchor_json: input.progress_anchor_json,
       progress_percent: input.progress_percent,
       last_device_id: device_id,
       last_read_at: input.last_read_at,
-    });
+    };
+    if (
+      input.shelf_status === 'unread' ||
+      input.shelf_status === 'reading' ||
+      input.shelf_status === 'finished' ||
+      input.shelf_status === 'archived'
+    ) {
+      localPatch.shelf_status = input.shelf_status;
+    }
+    await localDb.userBooks.update(input.book_id, localPatch);
     // Coalesce pending progress updates for the same book
     await localDb.outbox.put({
       id: `progress:${input.book_id}`,

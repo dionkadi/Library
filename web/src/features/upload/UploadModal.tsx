@@ -147,6 +147,13 @@ function isTerminal(status: UploadTaskStatus): boolean {
   return status === 'done' || status === 'error' || status === 'cancelled';
 }
 
+/** Return a valid CSS `scaleX(<number>)` transform for a per-file upload bar. */
+export function taskProgressScaleX(status: UploadTaskStatus, progress: number): string {
+  const pct = isTerminal(status) ? 100 : Number.isFinite(progress) ? progress : 0;
+  const clamped = Math.max(0, Math.min(100, pct)) / 100;
+  return `scaleX(${clamped})`;
+}
+
 const ACCEPTED_EXTENSIONS = ['.epub', '.pdf'];
 
 function isSupportedFile(file: File): boolean {
@@ -564,13 +571,7 @@ export function UploadModal({
                                   : 'bg-[#A64B2A]'
                           }`}
                           style={{
-                            transform: `scaleX(${
-                              task.status === 'done' ||
-                              task.status === 'error' ||
-                              task.status === 'cancelled'
-                                ? 100
-                                : task.progress
-                            } / 100)`,
+                            transform: taskProgressScaleX(task.status, task.progress),
                             transition: 'transform 160ms linear',
                           }}
                         />

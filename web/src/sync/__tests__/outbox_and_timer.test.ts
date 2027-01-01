@@ -54,4 +54,51 @@ describe('ReadingSessionTracker & SyncEngine', () => {
     const meta = await localDb.syncMeta.get('cursor');
     expect(meta?.value).toBe('5');
   });
+
+  it('enqueueProgress updates local Dexie shelf_status immediately for unread -> reading', async () => {
+    await localDb.userBooks.put({
+      id: 'ub-1',
+      book_id: 'b-unread',
+      title: 'Unread Book',
+      custom_title: null,
+      authors_json: '[]',
+      format: 'epub',
+      parse_status: 'ready',
+      cover_key: null,
+      page_count: null,
+      shelf_status: 'unread',
+      progress_anchor_json: null,
+      progress_percent: 0,
+      total_read_seconds: 0,
+      last_device_id: null,
+      last_read_at: null,
+      sync_version: 1,
+      updated_at: 1000,
+      deleted_at: null,
+    });
+
+    const engine = new SyncEngine({
+      push: vi.fn().mockResolvedValue({ sync_version: 2 }),
+      pull: vi.fn().mockResolvedValue({
+        sync_version: 2,
+        user_books: [],
+        annotations: [],
+        shelves: [],
+        shelf_books: [],
+        reading_sessions: [],
+      }),
+    });
+
+    await engine.enqueueProgress({
+      book_id: 'b-unread',
+      shelf_status: 'reading',
+      progress_anchor_json: '{"type":"epub-cfi","cfi":"epubcfi(/6/2!/4/2:0)","percentage":0.25}',
+      progress_percent: 0.25,
+      last_read_at: 2000,
+    });
+
+    const updated = await localDb.userBooks.get('b-unread');
+    expect(updated?.shelf_status).toBe('reading');
+    expect(updated?.progress_percent).toBe(0.25);
+  });
 });

@@ -1119,6 +1119,48 @@ async fn sync_push_validates_shelf_and_anchor_and_preserves_finished() {
             .await
             .unwrap();
     assert_eq!(status, "reading");
+
+    // Progress push without shelf_status automatically promotes 'unread' -> 'reading',
+    // while keeping 'archived' untouched.
+    sqlx::query(
+        "UPDATE user_books SET shelf_status = 'unread', last_read_at = NULL WHERE user_id = ?1 AND book_id = ?2",
+    )
+    .bind(&user.id)
+    .bind(&book_id)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+    sync.push(&user.id, base_payload(vec![progress(None, valid_anchor)], vec![]))
+        .await
+        .unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT shelf_status FROM user_books WHERE user_id = ?1 AND book_id = ?2")
+            .bind(&user.id)
+            .bind(&book_id)
+            .fetch_one(&pools.read)
+            .await
+            .unwrap();
+    assert_eq!(status, "reading");
+
+    sqlx::query(
+        "UPDATE user_books SET shelf_status = 'archived', last_read_at = NULL WHERE user_id = ?1 AND book_id = ?2",
+    )
+    .bind(&user.id)
+    .bind(&book_id)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+    sync.push(&user.id, base_payload(vec![progress(None, valid_anchor)], vec![]))
+        .await
+        .unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT shelf_status FROM user_books WHERE user_id = ?1 AND book_id = ?2")
+            .bind(&user.id)
+            .bind(&book_id)
+            .fetch_one(&pools.read)
+            .await
+            .unwrap();
+    assert_eq!(status, "archived");
 }
 
 #[tokio::test]

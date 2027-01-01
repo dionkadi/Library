@@ -201,7 +201,7 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
                     <Link
                       key={to}
                       to={to}
-                      className={`pressable inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium ${
+                      className={`pressable-snap inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium ${
                         active
                           ? 'bg-[#1C1917] text-[#FAF8F4] shadow-xs'
                           : 'text-stone-600 hover:bg-stone-200/60 hover:text-[#1C1917]'
@@ -286,7 +286,7 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
                 <Link
                   key={to}
                   to={to}
-                  className={`pressable flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+                  className={`pressable-snap flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
                     active ? 'text-[#A64B2A]' : 'text-stone-500'
                   }`}
                 >

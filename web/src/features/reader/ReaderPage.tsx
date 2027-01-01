@@ -29,7 +29,11 @@ import { InBookSearchDrawer } from './InBookSearchDrawer';
 import { FootnoteModal } from './FootnoteModal';
 import { ImageLightbox } from './ImageLightbox';
 import { THEME_STYLES } from './readerThemes';
-import { flushPendingProgress, shouldShowRemoteSyncBanner } from './readerLifecycle';
+import {
+  flushPendingProgress,
+  resolveReadingShelfStatus,
+  shouldShowRemoteSyncBanner,
+} from './readerLifecycle';
 import {
   createProgressSuppressionState,
   resolveInitialReaderTarget,
@@ -546,6 +550,11 @@ export function ReaderPage({
           latestPercentRef.current = percentage;
           tracker.recordActivity(percentage);
           progressDirtyRef.current = true;
+          const nextStatus = resolveReadingShelfStatus(localShelfStatusRef.current);
+          if (nextStatus !== localShelfStatusRef.current) {
+            localShelfStatusRef.current = nextStatus;
+            setLocalShelfStatus(nextStatus);
+          }
 
           if (progressTimerRef.current !== null) {
             window.clearTimeout(progressTimerRef.current);
@@ -556,10 +565,11 @@ export function ReaderPage({
               progressDirtyRef.current = false;
               return;
             }
+            const effectiveStatus = resolveReadingShelfStatus(localShelfStatusRef.current);
             void syncEngine
               .enqueueProgress({
                 book_id: bookId,
-                shelf_status: localShelfStatusRef.current ?? 'reading',
+                shelf_status: effectiveStatus,
                 progress_anchor_json: JSON.stringify(anchor),
                 progress_percent: percentage,
                 last_read_at: Date.now(),
@@ -715,7 +725,7 @@ export function ReaderPage({
           latestPercentRef.current,
           deviceId,
           Date.now(),
-          localShelfStatusRef.current ?? 'reading',
+          resolveReadingShelfStatus(localShelfStatusRef.current),
         );
         try {
           void fetch('/api/sync/push', {
@@ -759,7 +769,7 @@ export function ReaderPage({
           true,
           syncEngine,
           runSync,
-          localShelfStatusRef.current ?? undefined,
+          resolveReadingShelfStatus(localShelfStatusRef.current),
         );
       }
       trackerRef.current?.flush(latestPercentRef.current);

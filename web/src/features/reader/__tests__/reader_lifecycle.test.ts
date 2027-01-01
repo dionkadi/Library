@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { flushPendingProgress, shouldShowRemoteSyncBanner } from '../readerLifecycle';
+import {
+  flushPendingProgress,
+  resolveReadingShelfStatus,
+  shouldShowRemoteSyncBanner,
+} from '../readerLifecycle';
 
 describe('readerLifecycle', () => {
   it('flushes dirty progress and waits for enqueue before running sync', async () => {
@@ -41,7 +45,7 @@ describe('readerLifecycle', () => {
     expect(order).toEqual(['enqueue', 'sync']);
   });
 
-  it('forwards an explicit shelfStatus in the flush payload', async () => {
+  it('forwards an explicit shelfStatus in the flush payload and promotes unread to reading', async () => {
     const enqueueProgress = vi.fn().mockResolvedValue(undefined);
     const runSync = vi.fn().mockResolvedValue(undefined);
     await flushPendingProgress(
@@ -57,6 +61,29 @@ describe('readerLifecycle', () => {
       expect.objectContaining({ shelf_status: 'finished' }),
     );
     expect(runSync).toHaveBeenCalledOnce();
+
+    enqueueProgress.mockClear();
+    await flushPendingProgress(
+      'b1',
+      { type: 'epub-cfi', cfi: 'epubcfi(/6/2)', percentage: 0.15 },
+      0.15,
+      true,
+      { enqueueProgress },
+      runSync,
+      'unread',
+    );
+    expect(enqueueProgress).toHaveBeenCalledWith(
+      expect.objectContaining({ shelf_status: 'reading' }),
+    );
+  });
+
+  it('resolveReadingShelfStatus promotes unread/nullish to reading while preserving finished/archived', () => {
+    expect(resolveReadingShelfStatus('unread')).toBe('reading');
+    expect(resolveReadingShelfStatus(null)).toBe('reading');
+    expect(resolveReadingShelfStatus(undefined)).toBe('reading');
+    expect(resolveReadingShelfStatus('reading')).toBe('reading');
+    expect(resolveReadingShelfStatus('finished')).toBe('finished');
+    expect(resolveReadingShelfStatus('archived')).toBe('archived');
   });
 
   it('does nothing when progress is not dirty', async () => {
