@@ -1,25 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft,
   ChevronLeft,
   ChevronRight,
-  List,
-  Type,
-  NotebookPen,
-  Minus,
-  Plus,
   X,
   Loader2,
   Undo2,
-  Trash2,
 } from 'lucide-react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { apiClient } from '../../api/client';
 import { localDb, type LocalUserBook } from '../../sync/db';
 import type { SyncEngine } from '../../sync/engine';
 import { ReadingSessionTracker } from '../../sync/timer';
-import { themeHighlightColor } from '../../engine/colors';
 import type {
   Anchor,
   AnnotationScreenRect,
@@ -43,7 +35,11 @@ import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
 import { useWakeLock } from './useWakeLock';
 import { PageFlipOverlay, type PageFlipHandle } from './PageFlipOverlay';
-import { HoldActionButton } from '../../components/HoldActionButton';
+import { ReaderHeader } from './ReaderHeader';
+import { ReaderFooter } from './ReaderFooter';
+import { ReaderSettingsSheet } from './ReaderSettingsPanel';
+import { ReaderTocDrawer } from './ReaderTocDrawer';
+import { ReaderNotesDrawer, type LocalBookNote } from './ReaderNotesDrawer';
 import { toast } from '../../components/Toast';
 import { v7 as uuidv7 } from 'uuid';
 
@@ -90,19 +86,6 @@ function loadReaderSettings(): ReaderSettings {
   } catch {
     return DEFAULT_SETTINGS;
   }
-}
-
-interface LocalBookNote {
-  id: string;
-  anchor: Anchor;
-  color: string;
-  quote: string;
-  prefix: string;
-  suffix: string;
-  noteMarkdown: string;
-  updatedAt: number;
-  tagsJson: string;
-  anchorValid: boolean;
 }
 
 function parseStoredAnchor(raw: string | null): Anchor | null {
@@ -193,7 +176,6 @@ export function ReaderPage({
   const [columnCount, setColumnCount] = useState<number>(1);
   const [toc, setToc] = useState<TocEntry[]>([]);
   const [progressPct, setProgressPct] = useState(0);
-  const [scrubValue, setScrubValue] = useState<number | null>(null);
   const [returnSpot, setReturnSpot] = useState<{
     anchor: Anchor | null;
     pct: number;
@@ -303,7 +285,7 @@ export function ReaderPage({
     });
   }, []);
 
-  const triggerPageTurn = useCallback((dir: 1 | -1, opts?: { instant?: boolean }) => {
+  const triggerPageTurn = useCallback((dir: 1 | -1, opts: { instant?: boolean } = {}) => {
     resumeProgressTracking();
     setSelection(null);
     selectionRef.current = null;
@@ -315,7 +297,8 @@ export function ReaderPage({
     const isRapid = now - lastTurnAtRef.current < 130;
     lastTurnAtRef.current = now;
 
-    if (opts?.instant || isRapid) {
+    if (opts.instant || isRapid) {
+      // Instant turns (keyboard shortcuts) skip the paper-peel overlay entirely.
       pageFlipRef.current?.cancel();
     } else if (anim === 'flip' && isPaginated) {
       pageFlipRef.current?.playTurn(dir);
@@ -355,7 +338,7 @@ export function ReaderPage({
         (e.key === 'ArrowDown' && isPaginated)
       ) {
         e.preventDefault();
-        triggerPageTurn(1, { instant: e.repeat });
+        triggerPageTurn(1, { instant: true });
       } else if (
         e.key === 'ArrowLeft' ||
         e.key === 'PageUp' ||
@@ -365,7 +348,7 @@ export function ReaderPage({
         (e.key === 'ArrowUp' && isPaginated)
       ) {
         e.preventDefault();
-        triggerPageTurn(-1, { instant: e.repeat });
+        triggerPageTurn(-1, { instant: true });
       } else if (e.key === 't' || e.key === 'T') {
         e.preventDefault();
         setTocOpen((v) => !v);
@@ -402,14 +385,14 @@ export function ReaderPage({
     [triggerPageTurn, updateSettings, resumeProgressTracking],
   );
 
-  function rememberReturnSpot() {
+  const rememberReturnSpot = useCallback(() => {
     if (latestAnchorRef.current) {
       setReturnSpot({
         anchor: latestAnchorRef.current,
         pct: Math.round(latestPercentRef.current * 100),
       });
     }
-  }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -794,67 +777,76 @@ export function ReaderPage({
     void runSync();
   }
 
-  async function persistAnnotation(
-    noteId: string,
-    patch: Partial<Pick<LocalBookNote, 'color' | 'noteMarkdown'>>,
-    successMessage: string,
-  ) {
-    if (!bookId) return;
-    const current = annotationsRef.current.find((n) => n.id === noteId);
-    if (!current) return;
-    const updatedAt = Math.max(Date.now(), current.updatedAt + 1);
-    const updated: LocalBookNote = { ...current, ...patch, updatedAt };
-    // Optimistic local update before awaiting Dexie so back-to-back edits
-    // (e.g. textarea blur save then color click) compose instead of racing.
-    const next = annotationsRef.current.map((n) => (n.id === noteId ? updated : n));
-    annotationsRef.current = next;
-    setBookNotes(next);
-    if (patch.color !== undefined) {
-      engineRef.current?.renderAnnotations(next);
-    }
-    try {
-      await syncEngine.enqueueAnnotation({
-        id: updated.id,
-        book_id: bookId,
-        anchor_type: updated.anchor.type,
-        anchor_json: JSON.stringify(updated.anchor),
-        quote_text: updated.quote,
-        context_prefix: updated.prefix,
-        context_suffix: updated.suffix,
-        note_markdown: updated.noteMarkdown,
-        color: updated.color,
-        tags_json: updated.tagsJson || '[]',
-        updated_at: updatedAt,
-        deleted_at: null,
-      });
-    } catch (err) {
-      const currentNotes = annotationsRef.current;
-      const stillOptimistic = currentNotes.some(
-        (n) => n.id === noteId && n.updatedAt === updatedAt,
-      );
-      if (stillOptimistic) {
-        const rolledBack = currentNotes.map((n) => (n.id === noteId ? current : n));
-        annotationsRef.current = rolledBack;
-        setBookNotes(rolledBack);
-        if (patch.color !== undefined) {
-          engineRef.current?.renderAnnotations(rolledBack);
-        }
+  const persistAnnotation = useCallback(
+    async (
+      noteId: string,
+      patch: Partial<Pick<LocalBookNote, 'color' | 'noteMarkdown'>>,
+      successMessage: string,
+    ) => {
+      if (!bookId) return;
+      const current = annotationsRef.current.find((n) => n.id === noteId);
+      if (!current) return;
+      const updatedAt = Math.max(Date.now(), current.updatedAt + 1);
+      const updated: LocalBookNote = { ...current, ...patch, updatedAt };
+      // Optimistic local update before awaiting Dexie so back-to-back edits
+      // (e.g. textarea blur save then color click) compose instead of racing.
+      const next = annotationsRef.current.map((n) => (n.id === noteId ? updated : n));
+      annotationsRef.current = next;
+      setBookNotes(next);
+      if (patch.color !== undefined) {
+        engineRef.current?.renderAnnotations(next);
       }
-      console.error('[reader] failed to persist annotation', err);
-      toast(err instanceof Error ? `保存失败：${err.message}` : '保存失败，请重试', 'error');
-      return;
-    }
-    toast(successMessage, 'success');
-    void runSync();
-  }
+      try {
+        await syncEngine.enqueueAnnotation({
+          id: updated.id,
+          book_id: bookId,
+          anchor_type: updated.anchor.type,
+          anchor_json: JSON.stringify(updated.anchor),
+          quote_text: updated.quote,
+          context_prefix: updated.prefix,
+          context_suffix: updated.suffix,
+          note_markdown: updated.noteMarkdown,
+          color: updated.color,
+          tags_json: updated.tagsJson || '[]',
+          updated_at: updatedAt,
+          deleted_at: null,
+        });
+      } catch (err) {
+        const currentNotes = annotationsRef.current;
+        const stillOptimistic = currentNotes.some(
+          (n) => n.id === noteId && n.updatedAt === updatedAt,
+        );
+        if (stillOptimistic) {
+          const rolledBack = currentNotes.map((n) => (n.id === noteId ? current : n));
+          annotationsRef.current = rolledBack;
+          setBookNotes(rolledBack);
+          if (patch.color !== undefined) {
+            engineRef.current?.renderAnnotations(rolledBack);
+          }
+        }
+        console.error('[reader] failed to persist annotation', err);
+        toast(err instanceof Error ? `保存失败：${err.message}` : '保存失败，请重试', 'error');
+        return;
+      }
+      toast(successMessage, 'success');
+      void runSync();
+    },
+    [bookId, syncEngine, runSync],
+  );
 
-  async function handleUpdateNote(note: LocalBookNote, nextMarkdown: string) {
-    await persistAnnotation(note.id, { noteMarkdown: nextMarkdown }, '笔记已更新');
-  }
+  const handleUpdateNote = useCallback(
+    async (note: LocalBookNote, nextMarkdown: string) => {
+      await persistAnnotation(note.id, { noteMarkdown: nextMarkdown }, '笔记已更新');
+    },
+    [persistAnnotation],
+  );
 
-  async function handleUpdateColor(noteId: string, color: string) {
-    await persistAnnotation(noteId, { color }, '已更新高亮颜色');
-  }
+  const handleUpdateColor = useCallback(
+    async (noteId: string, color: string) => {
+      await persistAnnotation(noteId, { color }, '已更新高亮颜色');
+    },
+    [persistAnnotation],
+  );
 
   function dismissFinishPrompt() {
     setFinishPromptDismissed(true);
@@ -897,32 +889,88 @@ export function ReaderPage({
     }
   }
 
-  async function handleDeleteNote(note: LocalBookNote) {
-    if (!bookId) return;
-    const current = annotationsRef.current.find((n) => n.id === note.id) ?? note;
-    const deletedAt = Math.max(Date.now(), current.updatedAt + 1);
-    await syncEngine.enqueueAnnotation({
-      id: current.id,
-      book_id: bookId,
-      anchor_type: current.anchor.type,
-      anchor_json: JSON.stringify(current.anchor),
-      quote_text: current.quote,
-      context_prefix: current.prefix,
-      context_suffix: current.suffix,
-      note_markdown: current.noteMarkdown,
-      color: current.color,
-      tags_json: current.tagsJson || '[]',
-      updated_at: deletedAt,
-      deleted_at: deletedAt,
-    });
-    const next = annotationsRef.current.filter((n) => n.id !== current.id);
-    annotationsRef.current = next;
-    setBookNotes(next);
-    engineRef.current?.renderAnnotations(next);
-    setHighlightEdit((cur) => (cur?.noteId === current.id ? null : cur));
-    toast('已删除划线笔记', 'success');
-    void runSync();
-  }
+  const handleDeleteNote = useCallback(
+    async (note: LocalBookNote) => {
+      if (!bookId) return;
+      const current = annotationsRef.current.find((n) => n.id === note.id) ?? note;
+      const deletedAt = Math.max(Date.now(), current.updatedAt + 1);
+      await syncEngine.enqueueAnnotation({
+        id: current.id,
+        book_id: bookId,
+        anchor_type: current.anchor.type,
+        anchor_json: JSON.stringify(current.anchor),
+        quote_text: current.quote,
+        context_prefix: current.prefix,
+        context_suffix: current.suffix,
+        note_markdown: current.noteMarkdown,
+        color: current.color,
+        tags_json: current.tagsJson || '[]',
+        updated_at: deletedAt,
+        deleted_at: deletedAt,
+      });
+      const next = annotationsRef.current.filter((n) => n.id !== current.id);
+      annotationsRef.current = next;
+      setBookNotes(next);
+      engineRef.current?.renderAnnotations(next);
+      setHighlightEdit((cur) => (cur?.noteId === current.id ? null : cur));
+      toast('已删除划线笔记', 'success');
+      void runSync();
+    },
+    [bookId, syncEngine, runSync],
+  );
+
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const closeToc = useCallback(() => setTocOpen(false), []);
+  const closeNotes = useCallback(() => setNotesOpen(false), []);
+
+  const toggleToc = useCallback(() => {
+    setTocOpen((v) => !v);
+    setSettingsOpen(false);
+    setNotesOpen(false);
+  }, []);
+
+  const toggleSettings = useCallback(() => {
+    setSettingsOpen((v) => !v);
+    setNotesOpen(false);
+    setTocOpen(false);
+  }, []);
+
+  const toggleNotes = useCallback(() => {
+    setNotesOpen((v) => !v);
+    setSettingsOpen(false);
+    setTocOpen(false);
+  }, []);
+
+  const handleTocSelect = useCallback(
+    (href: string) => {
+      rememberReturnSpot();
+      resumeProgressTracking();
+      void engineRef.current?.goToHref?.(href);
+      setTocOpen(false);
+    },
+    [rememberReturnSpot, resumeProgressTracking],
+  );
+
+  const handleJumpToNote = useCallback(
+    (note: LocalBookNote) => {
+      rememberReturnSpot();
+      resumeProgressTracking();
+      void engineRef.current?.goTo(note.anchor);
+      setNotesOpen(false);
+    },
+    [rememberReturnSpot, resumeProgressTracking],
+  );
+
+  const handleScrubCommit = useCallback(
+    (fraction: number) => {
+      resumeProgressTracking();
+      void engineRef.current?.goToFraction?.(fraction);
+    },
+    [resumeProgressTracking],
+  );
+
+  const handlePrevPage = useCallback(() => triggerPageTurn(-1), [triggerPageTurn]);
+  const handleNextPage = useCallback(() => triggerPageTurn(1), [triggerPageTurn]);
 
   const popoverPosition = useMemo(() => {
     if (!selection) return null;
@@ -946,9 +994,7 @@ export function ReaderPage({
   }, [selection]);
 
   const theme = THEME_STYLES[settings.theme];
-  const activePillStyle = { backgroundColor: theme.pillBg, color: theme.text };
-  const activeFraction = scrubValue !== null ? scrubValue / 1000 : progressPct;
-  const pctDisplay = Math.round(Math.max(0, Math.min(1, activeFraction)) * 100);
+  const pctDisplay = Math.round(Math.max(0, Math.min(1, progressPct)) * 100);
   const showSideRails = settings.flow === 'paginated' || bookFormat === 'pdf';
   const showCenterSpine =
     bookFormat === 'epub' &&
@@ -966,285 +1012,6 @@ export function ReaderPage({
     shelfStatus !== 'finished' &&
     !finishPromptDismissed;
 
-  const settingsPanelBody = (
-    <>
-      {/* Themes */}
-      <div className="mb-4 grid grid-cols-4 gap-2">
-        {(Object.keys(THEME_STYLES) as ReaderSettings['theme'][]).map((key) => {
-          const t = THEME_STYLES[key];
-          const active = settings.theme === key;
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => updateSettings({ theme: key })}
-              className={`pressable flex flex-col items-center gap-1 rounded-xl border p-1.5 text-[11px] ${
-                active ? 'ring-2 ring-[#A64B2A]' : ''
-              }`}
-              style={{
-                borderColor: theme.panelBorder,
-                backgroundColor: active ? theme.panelSurface : 'transparent',
-              }}
-            >
-              <span
-                className="h-7 w-full rounded-lg border sm:h-6"
-                style={{ backgroundColor: t.swatch, borderColor: theme.panelBorder }}
-              />
-              <span style={{ color: theme.text }}>{t.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Font Family (EPUB) */}
-      {bookFormat === 'epub' && (
-        <div className="mb-3 flex items-center justify-between">
-          <span className="text-xs" style={{ color: theme.muted }}>字体</span>
-          <div
-            className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
-            style={{ backgroundColor: theme.panelSurface }}
-          >
-            {(
-              [
-                { id: 'serif', label: '衬线' },
-                { id: 'sans', label: '黑体' },
-                { id: 'publisher', label: '原书' },
-              ] as const
-            ).map((f) => {
-              const selected = (settings.fontFamily ?? 'serif') === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => updateSettings({ fontFamily: f.id })}
-                  className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
-                    selected ? 'shadow-2xs' : ''
-                  }`}
-                  style={selected ? activePillStyle : { color: theme.muted }}
-                >
-                  {f.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Font Size / PDF Scale */}
-      <div className="mb-3 flex items-center justify-between">
-        <span className="text-xs" style={{ color: theme.muted }}>
-          {bookFormat === 'pdf' ? '页面缩放' : '字号'}
-        </span>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            aria-label="减小字号"
-            onClick={() => updateSettings({ fontSize: Math.max(12, settings.fontSize - 1) })}
-            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border sm:h-7 sm:w-7"
-            style={{
-              borderColor: theme.panelBorder,
-              backgroundColor: theme.panelSurface,
-              color: theme.text,
-            }}
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <span className="tabular-nums w-9 text-center text-xs font-medium">
-            {settings.fontSize}
-          </span>
-          <button
-            type="button"
-            aria-label="增大字号"
-            onClick={() => updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) })}
-            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border sm:h-7 sm:w-7"
-            style={{
-              borderColor: theme.panelBorder,
-              backgroundColor: theme.panelSurface,
-              color: theme.text,
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {bookFormat === 'epub' && (
-        <>
-          <div className="mb-3 flex items-center justify-between">
-            <span className="text-xs" style={{ color: theme.muted }}>行距</span>
-            <div className="flex items-center gap-1.5">
-              {[1.5, 1.75, 2.0].map((lh) => {
-                const selected = Math.abs(settings.lineHeight - lh) < 0.05;
-                return (
-                  <button
-                    key={lh}
-                    type="button"
-                    onClick={() => updateSettings({ lineHeight: lh })}
-                    className={`pressable rounded-lg px-2.5 py-1.5 text-[11px] font-medium tabular-nums sm:px-2 sm:py-1 ${
-                      selected ? 'shadow-2xs' : ''
-                    }`}
-                    style={
-                      selected
-                        ? activePillStyle
-                        : { backgroundColor: theme.panelSurface, color: theme.muted }
-                    }
-                  >
-                    {lh.toFixed(lh === 1.75 ? 2 : 1)}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mb-3 hidden items-center justify-between sm:flex">
-            <span className="text-xs" style={{ color: theme.muted }}>版面栏数</span>
-            <div
-              className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
-              style={{ backgroundColor: theme.panelSurface }}
-            >
-              {(
-                [
-                  { id: 'auto', label: '自动' },
-                  { id: 1, label: '单页' },
-                  { id: 2, label: '双页' },
-                ] as const
-              ).map((c) => {
-                const selected = (settings.columns ?? 'auto') === c.id;
-                return (
-                  <button
-                    key={String(c.id)}
-                    type="button"
-                    onClick={() => updateSettings({ columns: c.id })}
-                    className={`pressable rounded-md px-2.5 py-1 font-medium ${
-                      selected ? 'shadow-2xs' : ''
-                    }`}
-                    style={selected ? activePillStyle : { color: theme.muted }}
-                  >
-                    {c.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mb-3 hidden items-center justify-between sm:flex">
-            <span className="text-xs" style={{ color: theme.muted }}>版心宽度</span>
-            <div
-              className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
-              style={{ backgroundColor: theme.panelSurface }}
-            >
-              {(
-                [
-                  { id: 'narrow', label: '窄栏' },
-                  { id: 'medium', label: '适中' },
-                  { id: 'wide', label: '宽栏' },
-                ] as const
-              ).map((w) => {
-                const selected = (settings.pageWidth ?? 'medium') === w.id;
-                return (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => updateSettings({ pageWidth: w.id })}
-                    className={`pressable rounded-md px-2.5 py-1 font-medium ${
-                      selected ? 'shadow-2xs' : ''
-                    }`}
-                    style={selected ? activePillStyle : { color: theme.muted }}
-                  >
-                    {w.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mb-3 flex items-center justify-between">
-            <span className="text-xs" style={{ color: theme.muted }}>翻页方式</span>
-            <div
-              className="grid grid-cols-2 gap-1 rounded-lg p-0.5 text-[11px]"
-              style={{ backgroundColor: theme.panelSurface }}
-            >
-              {(['paginated', 'scrolled'] as const).map((flow) => {
-                const selected = settings.flow === flow;
-                return (
-                  <button
-                    key={flow}
-                    type="button"
-                    onClick={() => updateSettings({ flow })}
-                    className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
-                      selected ? 'shadow-2xs' : ''
-                    }`}
-                    style={selected ? activePillStyle : { color: theme.muted }}
-                  >
-                    {flow === 'paginated' ? '分页' : '滚动'}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </>
-      )}
-
-      {/* Page-Turn Animation Selector (EPUB & PDF) */}
-      <div className="flex items-center justify-between gap-2">
-        <span className="shrink-0 text-xs" style={{ color: theme.muted }}>翻页动画</span>
-        <div
-          className="grid grid-cols-4 gap-1 rounded-lg p-0.5 text-[11px]"
-          style={{ backgroundColor: theme.panelSurface }}
-        >
-          {(
-            [
-              { id: 'flip', label: '仿真' },
-              { id: 'slide', label: '滑动' },
-              { id: 'fade', label: '淡入' },
-              { id: 'none', label: '无' },
-            ] as const
-          ).map((anim) => {
-            const selected = (settings.pageAnimation ?? 'flip') === anim.id;
-            return (
-              <button
-                key={anim.id}
-                type="button"
-                onClick={() => updateSettings({ pageAnimation: anim.id })}
-                className={`pressable rounded-md px-2 py-1.5 font-medium sm:py-1 ${
-                  selected ? 'shadow-2xs' : ''
-                }`}
-                style={selected ? activePillStyle : { color: theme.muted }}
-              >
-                {anim.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Keep Screen Awake Toggle */}
-      <div className="mt-3 flex items-center justify-between">
-        <span className="text-xs" style={{ color: theme.muted }}>阅读时屏幕常亮</span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={Boolean(settings.keepAwake)}
-          aria-label="阅读时屏幕常亮"
-          onClick={() => updateSettings({ keepAwake: !settings.keepAwake })}
-          className="pressable relative h-6 w-11 rounded-full border"
-          style={{
-            backgroundColor: settings.keepAwake ? '#A64B2A' : theme.panelSurface,
-            borderColor: settings.keepAwake ? '#A64B2A' : theme.panelBorder,
-          }}
-        >
-          <span
-            className="absolute top-0.5 h-[18px] w-[18px] rounded-full bg-white shadow-sm"
-            style={{
-              left: settings.keepAwake ? 'calc(100% - 20px)' : '2px',
-              transition: 'left 160ms var(--ease-out)',
-            }}
-          />
-        </button>
-      </div>
-    </>
-  );
-
   return (
     <div
       data-testid="reader-canvas"
@@ -1252,164 +1019,33 @@ export function ReaderPage({
       style={{
         backgroundColor: theme.bg,
         color: theme.text,
-        transition: 'background-color 200ms ease, color 200ms ease',
       }}
     >
       {/* Balanced 3-Column Floating Top Chrome */}
-      <header
-        data-testid="reader-header"
-        data-visible={chromeVisible ? 'true' : 'false'}
-        className="reader-chrome fixed inset-x-0 top-0 z-30 grid min-h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 backdrop-blur-md sm:gap-3 sm:px-5"
-        style={{
-          backgroundColor: theme.chromeBg,
-          color: theme.text,
-          borderBottom: `1px solid ${theme.border}`,
-          paddingTop: 'env(safe-area-inset-top)',
-          transform: chromeVisible ? 'translateY(0)' : 'translateY(-100%)',
-        }}
-      >
-        {/* Left Navigation */}
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <Link
-            to="/"
-            aria-label="返回书架"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">书架</span>
-          </Link>
-
-          <button
-            type="button"
-            onClick={() => {
-              setTocOpen((v) => !v);
-              setSettingsOpen(false);
-              setNotesOpen(false);
-            }}
-            aria-label="目录"
-            title="目录 (T)"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
-          >
-            <List className="h-4 w-4" />
-            <span className="hidden sm:inline">目录</span>
-          </button>
-        </div>
-
-        {/* Center Bounded Title & Chapter (strictly single-line truncated, never clips or overflows) */}
-        <div className="mx-auto flex w-full min-w-0 max-w-md flex-col items-center justify-center overflow-hidden py-1 text-center lg:max-w-lg">
-          <h1 className="font-editorial w-full truncate text-[13px] font-medium leading-4">
-            {bookTitle || '阅读器'}
-          </h1>
-          {chapterLabel && (
-            <p className="mt-0.5 w-full truncate text-[10px] leading-3" style={{ color: theme.muted }}>
-              {chapterLabel}
-            </p>
-          )}
-        </div>
-
-        {/* Right Controls */}
-        <div className="relative flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsOpen((v) => !v);
-              setNotesOpen(false);
-              setTocOpen(false);
-            }}
-            aria-label="排版与主题设置"
-            title="排版与主题 (S)"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
-          >
-            <Type className="h-4 w-4" />
-            <span className="hidden sm:inline">排版</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNotesOpen((v) => !v);
-              setSettingsOpen(false);
-              setTocOpen(false);
-            }}
-            aria-label="本书笔记"
-            title="本书笔记 (N)"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
-          >
-            <NotebookPen className="h-4 w-4" />
-            {bookNotes.length > 0 && (
-              <span className="tabular-nums rounded-full bg-[#A64B2A] px-1.5 py-0.2 text-[10px] font-semibold text-white">
-                {bookNotes.length}
-              </span>
-            )}
-          </button>
-
-          {/* Desktop Origin-Aware Typography & Animation Popover */}
-          {settingsOpen && (
-            <div
-              data-testid="reader-settings-panel"
-              className="popover-surface absolute right-0 top-11 z-40 hidden w-80 rounded-2xl border p-4 shadow-2xl shadow-black/20 sm:block"
-              style={{
-                transformOrigin: 'top right',
-                backgroundColor: theme.panelBg,
-                color: theme.text,
-                borderColor: theme.panelBorder,
-              }}
-            >
-              <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold" style={{ color: theme.text }}>阅读排版与动效</span>
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(false)}
-                  aria-label="关闭设置"
-                  className="pressable rounded p-0.5 opacity-70 hover:opacity-100"
-                  style={{ color: theme.muted }}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              {settingsPanelBody}
-            </div>
-          )}
-        </div>
-      </header>
+      <ReaderHeader
+        chromeVisible={chromeVisible}
+        theme={theme}
+        bookTitle={bookTitle}
+        chapterLabel={chapterLabel}
+        bookNotesCount={bookNotes.length}
+        bookFormat={bookFormat}
+        settings={settings}
+        settingsOpen={settingsOpen}
+        onToggleToc={toggleToc}
+        onToggleSettings={toggleSettings}
+        onToggleNotes={toggleNotes}
+        onCloseSettings={closeSettings}
+        onUpdateSettings={updateSettings}
+      />
 
       {/* Mobile Bottom Sheet for Typography & Animation Settings */}
       {settingsOpen && (
-        <div
-          className="modal-backdrop fixed inset-0 z-40 flex items-end bg-black/35 backdrop-blur-[1px] sm:hidden"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSettingsOpen(false);
-          }}
-        >
-          <div
-            data-testid="reader-settings-sheet"
-            className="sheet-surface max-h-[82dvh] w-full overflow-y-auto rounded-t-3xl border-t px-5 pt-3 shadow-2xl"
-            style={{
-              paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))',
-              backgroundColor: theme.panelBg,
-              color: theme.text,
-              borderColor: theme.panelBorder,
-            }}
-          >
-            <div
-              className="mx-auto mb-3 h-1 w-10 rounded-full"
-              style={{ backgroundColor: theme.muted, opacity: 0.5 }}
-            />
-            <div className="mb-4 flex items-center justify-between">
-              <span className="text-sm font-semibold" style={{ color: theme.text }}>阅读排版与动效</span>
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(false)}
-                aria-label="关闭设置"
-                className="pressable rounded-lg p-1 opacity-70 hover:opacity-100"
-                style={{ color: theme.muted }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            {settingsPanelBody}
-          </div>
-        </div>
+        <ReaderSettingsSheet
+          settings={settings}
+          bookFormat={bookFormat}
+          onUpdate={updateSettings}
+          onClose={closeSettings}
+        />
       )}
 
       {/* Full-Bleed Reading Viewport */}
@@ -1618,263 +1254,39 @@ export function ReaderPage({
       )}
 
       {/* Floating Bottom Scrubber & Navigation Bar */}
-      <footer
-        className="reader-chrome fixed inset-x-0 bottom-0 z-30 px-3 pt-2 backdrop-blur-md sm:px-6"
-        style={{
-          backgroundColor: theme.chromeBg,
-          color: theme.text,
-          borderTop: `1px solid ${theme.border}`,
-          transform: chromeVisible ? 'translateY(0)' : 'translateY(100%)',
-          paddingBottom: 'max(0.55rem, env(safe-area-inset-bottom))',
-        }}
-      >
-        <div className="mx-auto flex max-w-2xl items-center gap-2 sm:gap-3">
-          <button
-            type="button"
-            onClick={() => triggerPageTurn(-1)}
-            aria-label="上一页"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
-          >
-            <ChevronLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">上一页</span>
-          </button>
-
-          <div className="relative flex flex-1 items-center">
-            {scrubValue !== null && (
-              <div className="popover-surface pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 rounded-full bg-[#1C1917] px-3 py-1 text-[11px] font-medium text-[#FAF8F4] shadow-md tabular-nums">
-                跳至 {pctDisplay}%
-              </div>
-            )}
-            <div className="relative flex h-5 w-full items-center">
-              <div className="pointer-events-none h-1 w-full overflow-hidden rounded-full bg-current/15">
-                <div
-                  className="h-full origin-left rounded-full bg-[#A64B2A]"
-                  style={{
-                    transform: `scaleX(${Math.max(0.005, activeFraction)})`,
-                    transition: scrubValue !== null ? 'none' : 'transform 220ms var(--ease-out)',
-                  }}
-                />
-              </div>
-              <input
-                type="range"
-                aria-label="阅读进度拖动条"
-                min={0}
-                max={1000}
-                value={Math.round(activeFraction * 1000)}
-                onPointerDown={() => rememberReturnSpot()}
-                onChange={(e) => setScrubValue(Number(e.target.value))}
-                onPointerUp={(e) => {
-                  const v = Number(e.currentTarget.value);
-                  setScrubValue(null);
-                  resumeProgressTracking();
-                  void engineRef.current?.goToFraction?.(v / 1000);
-                }}
-                onKeyUp={(e) => {
-                  const v = Number(e.currentTarget.value);
-                  setScrubValue(null);
-                  resumeProgressTracking();
-                  void engineRef.current?.goToFraction?.(v / 1000);
-                }}
-                className="reader-scrubber absolute inset-0 h-full w-full"
-              />
-            </div>
-          </div>
-
-          <span className="tabular-nums w-9 text-right text-[11px] font-medium opacity-75">
-            {pctDisplay}%
-          </span>
-
-          <button
-            type="button"
-            onClick={() => triggerPageTurn(1)}
-            aria-label="下一页"
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
-          >
-            <span className="hidden sm:inline">下一页</span>
-            <ChevronRight className="h-4 w-4" />
-          </button>
-        </div>
-      </footer>
+      <ReaderFooter
+        chromeVisible={chromeVisible}
+        theme={theme}
+        progressPct={progressPct}
+        onScrubStart={rememberReturnSpot}
+        onScrubCommit={handleScrubCommit}
+        onPrev={handlePrevPage}
+        onNext={handleNextPage}
+      />
 
       {/* Left Slide-Over Table of Contents Drawer */}
       {tocOpen && (
-        <div
-          className="modal-backdrop fixed inset-0 z-40 flex justify-start bg-black/30 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setTocOpen(false);
-          }}
-        >
-          <aside
-            data-testid="reader-toc-drawer"
-            className="drawer-surface-left flex h-full w-full max-w-xs flex-col shadow-2xl sm:max-w-sm"
-            style={{ backgroundColor: theme.panelBg, color: theme.text }}
-          >
-            <div
-              className="flex items-center justify-between border-b px-5 py-4"
-              style={{ borderColor: theme.panelBorder }}
-            >
-              <div className="min-w-0">
-                <h2 className="font-editorial truncate text-base font-semibold">目录</h2>
-                <p className="truncate text-[11px]" style={{ color: theme.muted }}>{bookTitle}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTocOpen(false)}
-                aria-label="关闭目录"
-                className="pressable rounded-lg p-1.5 opacity-70 hover:opacity-100"
-                style={{ color: theme.muted }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="drawer-scroll flex-1 overflow-y-auto p-2.5">
-              {toc.length === 0 ? (
-                <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>本书未包含章节目录。</p>
-              ) : (
-                <ul className="space-y-0.5">
-                  {toc.map((item, idx) => {
-                    const active =
-                      (chapterHref && item.href === chapterHref) ||
-                      (chapterLabel && item.label === chapterLabel);
-                    const activeColor = theme.isDark ? '#E6B89C' : '#A64B2A';
-                    return (
-                      <li key={`${item.href}-${idx}`}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            rememberReturnSpot();
-                            resumeProgressTracking();
-                            void engineRef.current?.goToHref?.(item.href);
-                            setTocOpen(false);
-                          }}
-                          style={{
-                            paddingLeft: `${12 + Math.min(item.depth, 3) * 14}px`,
-                            backgroundColor: active
-                              ? theme.isDark
-                                ? 'rgba(166, 75, 42, 0.20)'
-                                : '#F7EBE5'
-                              : undefined,
-                            color: active ? activeColor : theme.text,
-                          }}
-                          className={`pressable flex w-full items-center gap-2 rounded-xl py-2 pr-3 text-left text-xs ${
-                            active ? 'font-semibold' : 'hover:opacity-75'
-                          }`}
-                        >
-                          <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: active ? activeColor : 'transparent' }}
-                          />
-                          <span className="line-clamp-2 leading-snug">{item.label}</span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          </aside>
-        </div>
+        <ReaderTocDrawer
+          theme={theme}
+          bookTitle={bookTitle}
+          toc={toc}
+          chapterHref={chapterHref}
+          chapterLabel={chapterLabel}
+          onSelect={handleTocSelect}
+          onClose={closeToc}
+        />
       )}
 
       {/* Right Slide-Over Book Notes Drawer */}
       {notesOpen && (
-        <div
-          className="modal-backdrop fixed inset-0 z-40 flex justify-end bg-black/30 backdrop-blur-[1px]"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setNotesOpen(false);
-          }}
-        >
-          <aside
-            data-testid="reader-notes-drawer"
-            className="drawer-surface flex h-full w-full max-w-sm flex-col shadow-2xl"
-            style={{ backgroundColor: theme.panelBg, color: theme.text }}
-          >
-            <div
-              className="flex items-center justify-between border-b px-5 py-4"
-              style={{ borderColor: theme.panelBorder }}
-            >
-              <div>
-                <h2 className="font-editorial text-base font-semibold">本书划线与笔记</h2>
-                <p className="text-[11px] tabular-nums" style={{ color: theme.muted }}>
-                  共 {bookNotes.length} 条记录
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setNotesOpen(false)}
-                aria-label="关闭笔记抽屉"
-                className="pressable rounded-lg p-1.5 opacity-70 hover:opacity-100"
-                style={{ color: theme.muted }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="drawer-scroll flex-1 space-y-3 overflow-y-auto p-4">
-              {bookNotes.length === 0 ? (
-                <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>
-                  在正文中选中任意文字即可高亮或记笔记。
-                </p>
-              ) : (
-                bookNotes.map((n) => (
-                  <div
-                    key={n.id}
-                    className="rounded-xl border p-3.5 shadow-2xs"
-                    style={{
-                      backgroundColor: theme.panelSurface,
-                      borderColor: theme.panelBorder,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        rememberReturnSpot();
-                        resumeProgressTracking();
-                        void engineRef.current?.goTo(n.anchor);
-                        setNotesOpen(false);
-                      }}
-                      className="pressable block w-full text-left"
-                    >
-                      <blockquote
-                        className="border-l-[3px] pl-2.5 text-xs leading-relaxed hover:opacity-80"
-                        style={{
-                          color: theme.text,
-                          borderColor: themeHighlightColor(n.color),
-                        }}
-                      >
-                        {n.quote}
-                      </blockquote>
-                    </button>
-                    <textarea
-                      key={`${n.id}:${n.noteMarkdown}`}
-                      defaultValue={n.noteMarkdown}
-                      rows={2}
-                      placeholder="添加批注（失焦保存）…"
-                      onBlur={(e) => {
-                        if (e.target.value !== n.noteMarkdown) {
-                          void handleUpdateNote(n, e.target.value);
-                        }
-                      }}
-                      className="mt-2.5 w-full resize-none rounded-lg border px-2.5 py-1.5 text-xs outline-none placeholder:text-stone-400 focus-visible:ring-2 focus-visible:ring-[#A64B2A]/40"
-                      style={{
-                        backgroundColor: theme.panelBg,
-                        borderColor: theme.panelBorder,
-                        color: theme.text,
-                      }}
-                    />
-                    <div className="mt-2 flex justify-end">
-                      <HoldActionButton
-                        label="长按删除"
-                        holdingLabel="继续按住…"
-                        icon={<Trash2 className="h-3 w-3" />}
-                        onConfirm={() => handleDeleteNote(n)}
-                      />
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </aside>
-        </div>
+        <ReaderNotesDrawer
+          theme={theme}
+          notes={bookNotes}
+          onJump={handleJumpToNote}
+          onUpdateNote={handleUpdateNote}
+          onDeleteNote={handleDeleteNote}
+          onClose={closeNotes}
+        />
       )}
 
       {/* In-Page Highlight Editor Popover */}

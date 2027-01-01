@@ -121,20 +121,6 @@ blockquote a,
   }
 }
 
-/* Staggered Card Entrance (never blocks interaction) */
-.card-enter {
-  opacity: 0;
-  transform: translateY(8px);
-  animation: card-fade-up 260ms var(--ease-out) forwards;
-}
-
-@keyframes card-fade-up {
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
 /* Centered Modal (scale 0.96 -> 1, never scale(0)) */
 .modal-backdrop {
   opacity: 1;
@@ -262,6 +248,14 @@ blockquote a,
   }
 }
 
+.toast-pill[data-exiting="true"] {
+  opacity: 0;
+  transform: translateY(100%) scale(0.96);
+  transition:
+    transform 180ms var(--ease-out),
+    opacity 180ms ease;
+}
+
 /* Morphing Label Blur Crossfade */
 .morph-label {
   display: inline-flex;
@@ -293,6 +287,9 @@ blockquote a,
   height: 100vh;
   height: 100dvh;
   overscroll-behavior: none;
+  transition:
+    background-color 200ms ease,
+    color 200ms ease;
 }
 
 /* Reader header/footer chrome: slide + synchronized theme transitions */
@@ -302,6 +299,18 @@ blockquote a,
     background-color 180ms ease,
     color 180ms ease,
     border-color 180ms ease;
+}
+
+.reader-progress-fill {
+  transition: transform 220ms var(--ease-out);
+}
+
+.reader-progress-fill[data-dragging="true"] {
+  transition: none;
+}
+
+.reader-switch-knob {
+  transition: left 160ms var(--ease-out);
 }
 
 /* Prevent iOS Safari automatic page zoom when focusing inputs on touch devices */
@@ -316,10 +325,16 @@ blockquote a,
 .sheet-surface {
   transform: translateY(0);
   overscroll-behavior: contain;
-  transition: transform 320ms var(--ease-drawer);
+  transition:
+    transform 320ms var(--ease-drawer),
+    opacity 200ms ease;
   @starting-style {
     transform: translateY(100%);
   }
+}
+
+.sheet-surface[data-dragging="true"] {
+  transition: none;
 }
 
 /* GPU-composited Paper-Peel Layer Hints (driven by WAAPI + finger touch) */
@@ -328,9 +343,12 @@ blockquote a,
 }
 
 .page-peel-layer {
-  will-change: transform, opacity;
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
+}
+
+.page-peel-stage[data-active="true"] .page-peel-layer {
+  will-change: transform, opacity;
 }
 
 /* Reduced Motion Accessibility */
@@ -340,9 +358,13 @@ blockquote a,
     transform: none;
   }
 
-  .card-enter {
-    transform: none;
-    animation: reduced-fade 180ms ease forwards;
+  .reader-chrome,
+  .reader-viewport,
+  .reader-progress-fill,
+  .reader-switch-knob,
+  .reader-scrubber::-webkit-slider-thumb,
+  .reader-scrubber::-moz-range-thumb {
+    transition: none;
   }
 
   .modal-panel,
@@ -350,7 +372,8 @@ blockquote a,
   .drawer-surface,
   .drawer-surface-left,
   .sheet-surface,
-  .toast-pill {
+  .toast-pill,
+  .toast-pill[data-exiting="true"] {
     transform: none;
     transition: opacity 180ms ease;
   }
@@ -365,15 +388,6 @@ blockquote a,
       transform: none;
       opacity: 0;
     }
-  }
-}
-
-@keyframes reduced-fade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
   }
 }
 

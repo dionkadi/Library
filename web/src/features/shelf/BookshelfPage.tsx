@@ -435,15 +435,13 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
         </div>
       ) : (
         <div className="grid grid-cols-2 items-stretch gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {visibleItems.map(({ book, authors }, idx) => {
+          {visibleItems.map(({ book, authors }) => {
             const isPinned = pinnedSet.has(book.book_id);
-            const staggerDelay = Math.min(idx * 35, 240);
 
             return (
               <article
                 key={book.book_id}
-                className="book-card card-enter group flex h-full flex-col"
-                style={{ animationDelay: `${staggerDelay}ms` }}
+                className="book-card group flex h-full flex-col"
               >
                 <Link
                   to={`/read/${book.book_id}`}

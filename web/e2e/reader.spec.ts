@@ -194,14 +194,13 @@ test.describe.serial('Personal Library Reader E2E (Desktop & Mobile)', () => {
 
     const pct0 = await getProgressPct(page);
 
-    // Press ArrowRight -> verify paper-peel animation is STILL gracefully active at 260ms (not too fast!)
+    // Keyboard turns are high-frequency: they apply instantly without the paper-peel overlay.
     await page.keyboard.press('ArrowRight');
     await page.waitForTimeout(260);
-    expect(await page.getByTestId('page-flip-overlay').getAttribute('data-active')).toBe('true');
-
-    // Wait for completion (~560ms total in spread mode) and verify strict progress advance
-    await page.waitForTimeout(450);
     expect(await page.getByTestId('page-flip-overlay').getAttribute('data-active')).toBe('false');
+
+    // Verify strict progress advance
+    await page.waitForTimeout(200);
     const pct1 = await getProgressPct(page);
     expect(pct1).toBeGreaterThan(pct0);
 

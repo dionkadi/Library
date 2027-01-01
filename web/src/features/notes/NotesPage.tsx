@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { BookOpen, Check, Copy, NotebookPen, Search, Trash2, X } from 'lucide-react';
@@ -30,7 +30,35 @@ export function NotesPage() {
   const [filter, setFilter] = useState('');
   const [colorFilter, setColorFilter] = useState('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [morphingId, setMorphingId] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
+  const copyMorphTimerRef = useRef<number | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyMorphTimerRef.current !== null) window.clearTimeout(copyMorphTimerRef.current);
+      if (copyResetTimerRef.current !== null) window.clearTimeout(copyResetTimerRef.current);
+    };
+  }, []);
+
+  function handleCopy(note: LocalAnnotation) {
+    void navigator.clipboard.writeText(note.quote_text);
+    if (copyMorphTimerRef.current !== null) window.clearTimeout(copyMorphTimerRef.current);
+    if (copyResetTimerRef.current !== null) window.clearTimeout(copyResetTimerRef.current);
+    setCopiedId(null);
+    setMorphingId(note.id);
+    toast('已复制摘录到剪贴板', 'success');
+    copyMorphTimerRef.current = window.setTimeout(() => {
+      copyMorphTimerRef.current = null;
+      setCopiedId(note.id);
+      setMorphingId((cur) => (cur === note.id ? null : cur));
+    }, 80);
+    copyResetTimerRef.current = window.setTimeout(() => {
+      copyResetTimerRef.current = null;
+      setCopiedId((cur) => (cur === note.id ? null : cur));
+    }, 1400);
+  }
 
   const bookMap = useMemo(
     () => new Map((liveBooks ?? []).map((b) => [b.book_id, b])),
@@ -161,7 +189,7 @@ export function NotesPage() {
         </div>
       ) : (
         <div className="space-y-4">
-          {visible.map((note, idx) => {
+          {visible.map((note) => {
             const book = bookMap.get(note.book_id);
             const title = book?.custom_title || book?.title || '未知书籍';
             const dateStr = new Date(note.updated_at).toLocaleDateString('zh-CN', {
@@ -172,8 +200,7 @@ export function NotesPage() {
             return (
               <article
                 key={note.id}
-                className="card-enter rounded-2xl border border-stone-900/[0.08] bg-white p-5 shadow-2xs"
-                style={{ animationDelay: `${Math.min(idx * 35, 210)}ms` }}
+                className="rounded-2xl border border-stone-900/[0.08] bg-white p-5 shadow-2xs"
               >
                 <div className="mb-3 flex items-center justify-between gap-2 text-xs">
                   <Link
@@ -224,18 +251,13 @@ export function NotesPage() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(note.quote_text);
-                        setCopiedId(note.id);
-                        toast('已复制摘录到剪贴板', 'success');
-                        window.setTimeout(
-                          () => setCopiedId((cur) => (cur === note.id ? null : cur)),
-                          1400,
-                        );
-                      }}
+                      onClick={() => handleCopy(note)}
                       className="pressable inline-flex items-center gap-1 rounded-lg border border-stone-900/10 bg-white px-2.5 py-1 text-xs font-medium text-stone-600 hover:border-stone-900/20 hover:text-[#1C1917]"
                     >
-                      <span className="morph-label" data-transitioning={false}>
+                      <span
+                        className="morph-label"
+                        data-transitioning={morphingId === note.id}
+                      >
                         {copiedId === note.id ? (
                           <Check className="h-3 w-3 text-emerald-600" />
                         ) : (

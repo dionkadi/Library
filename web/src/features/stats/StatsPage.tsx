@@ -138,11 +138,10 @@ export function StatsPage() {
           { label: '活跃阅读天数', value: `${activeDays} 天`, icon: CalendarDays },
           { label: '当前连续阅读', value: `${currentStreak} 天`, icon: Flame },
           { label: '已读完书籍', value: `${finishedCount} 本`, icon: BookCheck },
-        ].map(({ label, value, icon: Icon }, idx) => (
+        ].map(({ label, value, icon: Icon }) => (
           <div
             key={label}
-            className="card-enter rounded-2xl border border-stone-900/[0.08] bg-white p-4 shadow-2xs"
-            style={{ animationDelay: `${idx * 40}ms` }}
+            className="rounded-2xl border border-stone-900/[0.08] bg-white p-4 shadow-2xs"
           >
             <div className="mb-2 flex items-center justify-between text-stone-400">
               <span className="text-[11px] font-medium text-stone-500">{label}</span>
