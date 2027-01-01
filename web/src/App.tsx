@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Link,
   BrowserRouter,
@@ -18,19 +18,49 @@ import {
   LogOut,
   RefreshCw,
 } from 'lucide-react';
-import { AuthPage } from './features/auth/AuthPage';
-import { BookshelfPage } from './features/shelf/BookshelfPage';
-import { NotesPage } from './features/notes/NotesPage';
-import { StatsPage } from './features/stats/StatsPage';
-import { AdminPage } from './features/admin/AdminPage';
-import { SettingsPage } from './features/settings/SettingsPage';
-import { ReaderPage } from './features/reader/ReaderPage';
 import { apiClient } from './api/client';
 import { syncEngine } from './sync/instance';
 import { clearUserData, localDb } from './sync/db';
-import { clearOfflineCache } from './sync/opfs';
-import { clearCoverUrlCache } from './features/shelf/coverCache';
 import { Toaster, toast } from './components/Toast';
+
+const AuthPage = lazy(() =>
+  import('./features/auth/AuthPage').then((m) => ({ default: m.AuthPage })),
+);
+const BookshelfPage = lazy(() =>
+  import('./features/shelf/BookshelfPage').then((m) => ({ default: m.BookshelfPage })),
+);
+const NotesPage = lazy(() =>
+  import('./features/notes/NotesPage').then((m) => ({ default: m.NotesPage })),
+);
+const StatsPage = lazy(() =>
+  import('./features/stats/StatsPage').then((m) => ({ default: m.StatsPage })),
+);
+const AdminPage = lazy(() =>
+  import('./features/admin/AdminPage').then((m) => ({ default: m.AdminPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./features/settings/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const ReaderPage = lazy(() =>
+  import('./features/reader/ReaderPage').then((m) => ({ default: m.ReaderPage })),
+);
+
+function RouteFallback() {
+  return (
+    <div
+      data-testid="route-loading"
+      className="flex min-h-[60vh] flex-col items-center justify-center gap-3 bg-[#FAF8F4] text-stone-600"
+    >
+      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#1C1917] text-[#FAF8F4] shadow-sm">
+        <BookOpen className="h-5 w-5" />
+      </div>
+      <div className="flex items-center gap-2 text-xs text-stone-500">
+        <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#A64B2A]" />
+        <span>正在翻开书页…</span>
+      </div>
+    </div>
+  );
+}
 
 interface SessionUser {
   id: string;
@@ -69,10 +99,17 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
   useEffect(() => {
     void runSync();
     const onOnline = () => void runSync();
+    const onVisibilityChange = () => {
+      if (!document.hidden) void runSync();
+    };
     window.addEventListener('online', onOnline);
-    const interval = setInterval(() => void runSync(), 15_000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const interval = setInterval(() => {
+      if (!document.hidden) void runSync();
+    }, 15_000);
     return () => {
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       clearInterval(interval);
     };
   }, [runSync]);
@@ -80,9 +117,21 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
   async function performLocalLogoutCleanup() {
     apiClient.setAccessToken(null);
     syncEngine.invalidate();
-    await clearUserData();
-    await clearOfflineCache();
-    clearCoverUrlCache();
+    try {
+      await clearUserData();
+    } catch (err) {
+      console.error('[logout] clearUserData failed', err);
+    }
+    try {
+      const [{ clearOfflineCache }, { clearCoverUrlCache }] = await Promise.all([
+        import('./sync/opfs'),
+        import('./features/shelf/coverCache'),
+      ]);
+      await clearOfflineCache();
+      clearCoverUrlCache();
+    } catch (err) {
+      console.error('[logout] offline cache cleanup failed', err);
+    }
   }
 
   async function logout() {
@@ -198,28 +247,30 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
       )}
 
       <main className={isReaderRoute ? '' : 'pb-20 sm:pb-8'}>
-        <Routes>
-          <Route path="/" element={<BookshelfPage onSync={() => void runSync()} />} />
-          <Route path="/notes" element={<NotesPage />} />
-          <Route path="/stats" element={<StatsPage />} />
-          <Route
-            path="/settings"
-            element={
-              <SettingsPage user={user} onCurrentSessionRevoked={handleCurrentSessionRevoked} />
-            }
-          />
-          <Route
-            path="/admin"
-            element={
-              user.role === 'admin' ? (
-                <AdminPage onCurrentSessionRevoked={handleCurrentSessionRevoked} />
-              ) : (
-                <Navigate to="/" replace />
-              )
-            }
-          />
-          <Route path="/read/:bookId" element={<ReaderPage syncEngine={syncEngine} runSync={runSync} />} />
-        </Routes>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            <Route path="/" element={<BookshelfPage onSync={() => void runSync()} />} />
+            <Route path="/notes" element={<NotesPage />} />
+            <Route path="/stats" element={<StatsPage />} />
+            <Route
+              path="/settings"
+              element={
+                <SettingsPage user={user} onCurrentSessionRevoked={handleCurrentSessionRevoked} />
+              }
+            />
+            <Route
+              path="/admin"
+              element={
+                user.role === 'admin' ? (
+                  <AdminPage onCurrentSessionRevoked={handleCurrentSessionRevoked} />
+                ) : (
+                  <Navigate to="/" replace />
+                )
+              }
+            />
+            <Route path="/read/:bookId" element={<ReaderPage syncEngine={syncEngine} runSync={runSync} />} />
+          </Routes>
+        </Suspense>
       </main>
 
       {!isReaderRoute && (
@@ -300,11 +351,13 @@ export function App() {
             user ? (
               <Navigate to="/" replace />
             ) : (
-              <AuthPage
-                onAuthenticated={(u) =>
-                  setUser({ id: u.id, username: u.username, email: u.email, role: u.role })
-                }
-              />
+              <Suspense fallback={<RouteFallback />}>
+                <AuthPage
+                  onAuthenticated={(u) =>
+                    setUser({ id: u.id, username: u.username, email: u.email, role: u.role })
+                  }
+                />
+              </Suspense>
             )
           }
         />

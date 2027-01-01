@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { BookOpen, Check, Copy, NotebookPen, Search, Trash2, X } from 'lucide-react';
@@ -32,10 +32,17 @@ export function NotesPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
 
-  const bookMap = new Map((liveBooks ?? []).map((b) => [b.book_id, b]));
-  const notes = (liveNotes ?? [])
-    .filter((a) => !a.deleted_at)
-    .sort((a, b) => b.updated_at - a.updated_at);
+  const bookMap = useMemo(
+    () => new Map((liveBooks ?? []).map((b) => [b.book_id, b])),
+    [liveBooks],
+  );
+  const notes = useMemo(
+    () =>
+      (liveNotes ?? [])
+        .filter((a) => !a.deleted_at)
+        .sort((a, b) => b.updated_at - a.updated_at),
+    [liveNotes],
+  );
 
   async function saveNote(note: LocalAnnotation, markdown: string) {
     const updated: LocalAnnotation = {
@@ -60,17 +67,25 @@ export function NotesPage() {
     void syncEngine.syncNow();
   }
 
-  const visible = notes.filter((n) => {
-    if (colorFilter !== 'all' && n.color !== colorFilter) return false;
-    if (!filter.trim()) return true;
-    const q = filter.toLowerCase();
-    const title = (bookMap.get(n.book_id)?.custom_title || bookMap.get(n.book_id)?.title || '').toLowerCase();
-    return (
-      n.quote_text.toLowerCase().includes(q) ||
-      n.note_markdown.toLowerCase().includes(q) ||
-      title.includes(q)
-    );
-  });
+  const visible = useMemo(
+    () =>
+      notes.filter((n) => {
+        if (colorFilter !== 'all' && n.color !== colorFilter) return false;
+        if (!filter.trim()) return true;
+        const q = filter.toLowerCase();
+        const title = (
+          bookMap.get(n.book_id)?.custom_title ||
+          bookMap.get(n.book_id)?.title ||
+          ''
+        ).toLowerCase();
+        return (
+          n.quote_text.toLowerCase().includes(q) ||
+          n.note_markdown.toLowerCase().includes(q) ||
+          title.includes(q)
+        );
+      }),
+    [notes, colorFilter, filter, bookMap],
+  );
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8">

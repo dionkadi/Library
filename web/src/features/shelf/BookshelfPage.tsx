@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
@@ -57,7 +57,15 @@ function formatDuration(seconds: number): string {
   return `${h}h ${m % 60}m`;
 }
 
-export function BookCover({ book }: { book: LocalUserBook }) {
+function formatAuthors(authorsJson: string): string {
+  try {
+    return (JSON.parse(authorsJson) as string[]).join(', ');
+  } catch {
+    return '';
+  }
+}
+
+function BookCoverImpl({ book }: { book: LocalUserBook }) {
   const coverKey = book.parse_status === 'ready' && book.cover_key ? book.cover_key : null;
   const [coverUrl, setCoverUrl] = useState<string | null>(() => peekCoverUrl(book.book_id, coverKey));
   const title = book.custom_title || book.title;
@@ -141,6 +149,22 @@ export function BookCover({ book }: { book: LocalUserBook }) {
   );
 }
 
+function bookCoverPropsEqual(prev: { book: LocalUserBook }, next: { book: LocalUserBook }) {
+  const a = prev.book;
+  const b = next.book;
+  return (
+    a.book_id === b.book_id &&
+    a.cover_key === b.cover_key &&
+    a.parse_status === b.parse_status &&
+    a.format === b.format &&
+    a.progress_percent === b.progress_percent &&
+    a.custom_title === b.custom_title &&
+    a.title === b.title
+  );
+}
+
+export const BookCover = memo(BookCoverImpl, bookCoverPropsEqual);
+
 export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmin?: boolean }) {
   const liveBooks = useLiveQuery(
     () => localDb.userBooks.toArray(),
@@ -156,15 +180,25 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
   const [showUpload, setShowUpload] = useState(false);
   const [detailBookId, setDetailBookId] = useState<string | null>(null);
 
-  const pinnedSet = new Set((liveCached ?? []).filter((c) => c.pinned).map((c) => c.bookId));
-  const books = (liveBooks ?? [])
-    .filter((b) => !b.deleted_at)
-    .sort((a, b) => (b.last_read_at ?? b.updated_at) - (a.last_read_at ?? a.updated_at));
-
-  const totalReadSeconds = books.reduce((sum, b) => sum + (b.total_read_seconds || 0), 0);
-  const detailBook = detailBookId
-    ? (liveBooks ?? []).find((b) => b.book_id === detailBookId && !b.deleted_at) ?? null
-    : null;
+  const pinnedSet = useMemo(
+    () => new Set((liveCached ?? []).filter((c) => c.pinned).map((c) => c.bookId)),
+    [liveCached],
+  );
+  const books = useMemo(
+    () =>
+      (liveBooks ?? [])
+        .filter((b) => !b.deleted_at)
+        .sort((a, b) => (b.last_read_at ?? b.updated_at) - (a.last_read_at ?? a.updated_at)),
+    [liveBooks],
+  );
+  const totalReadSeconds = useMemo(
+    () => books.reduce((sum, b) => sum + (b.total_read_seconds || 0), 0),
+    [books],
+  );
+  const detailBook = useMemo(
+    () => (detailBookId ? books.find((b) => b.book_id === detailBookId) ?? null : null),
+    [books, detailBookId],
+  );
 
   async function runServerSearch(q: string, seq: number) {
     if (!q) return;
@@ -261,6 +295,11 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
         return localMatch || (serverIds?.has(b.book_id) ?? false);
       });
   }, [books, filter, trimmedQuery, serverIds]);
+
+  const visibleItems = useMemo(
+    () => visible.map((book) => ({ book, authors: formatAuthors(book.authors_json) })),
+    [visible],
+  );
 
   return (
     <div data-testid="bookshelf-root" className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -396,14 +435,7 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
         </div>
       ) : (
         <div className="grid grid-cols-2 items-stretch gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {visible.map((book, idx) => {
-            const authors = (() => {
-              try {
-                return (JSON.parse(book.authors_json) as string[]).join(', ');
-              } catch {
-                return '';
-              }
-            })();
+          {visibleItems.map(({ book, authors }, idx) => {
             const isPinned = pinnedSet.has(book.book_id);
             const staggerDelay = Math.min(idx * 35, 240);
 

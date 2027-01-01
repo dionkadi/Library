@@ -2,24 +2,26 @@ import { useEffect, useState } from 'react';
 import { UploadCloud, X, CheckCircle2, AlertCircle, FileText, Loader2 } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import { executeUploadWorkflow } from './uploadWorkflow';
-import { renderPdfCover } from './pdfCover';
 import { toast } from '../../components/Toast';
 export { executeUploadWorkflow } from './uploadWorkflow';
 
 export async function hashFileInWorker(file: File): Promise<string> {
-  const buffer = await file.arrayBuffer();
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('../../workers/hashWorker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = (e: MessageEvent<{ hex?: string; error?: string }>) => {
+    worker.onmessage = (
+      e: MessageEvent<{ type?: string; loaded?: number; total?: number; hex?: string; sha256?: string; error?: string }>,
+    ) => {
+      if (e.data.type === 'progress') return;
       worker.terminate();
-      if (e.data.hex) resolve(e.data.hex);
+      const digest = e.data.sha256 ?? e.data.hex;
+      if (digest) resolve(digest);
       else reject(new Error(e.data.error || 'hash failed'));
     };
     worker.onerror = (err) => {
       worker.terminate();
       reject(err);
     };
-    worker.postMessage({ buffer }, [buffer]);
+    worker.postMessage({ file });
   });
 }
 
@@ -52,7 +54,11 @@ export function UploadModal({
     try {
       const result = await executeUploadWorkflow(file, {
         hashFile: hashFileInWorker,
-        renderPdfCover: (f) => renderPdfCover(f),
+        renderPdfCover: async (f) => {
+          if (!f.name.toLowerCase().endsWith('.pdf')) return null;
+          const { renderPdfCover } = await import('./pdfCover');
+          return renderPdfCover(f);
+        },
         uploadInit: async (body) => {
           setProgress(45);
           setStatus('正在校验书库去重与获取直传通道…');

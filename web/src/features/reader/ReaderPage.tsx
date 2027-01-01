@@ -19,8 +19,6 @@ import { apiClient } from '../../api/client';
 import { localDb, type LocalUserBook } from '../../sync/db';
 import type { SyncEngine } from '../../sync/engine';
 import { ReadingSessionTracker } from '../../sync/timer';
-import { EpubReaderAdapter } from '../../engine/epubAdapter';
-import { PdfReaderAdapter } from '../../engine/pdfAdapter';
 import { themeHighlightColor } from '../../engine/colors';
 import type {
   Anchor,
@@ -459,10 +457,16 @@ export function ReaderPage({
         const source = await loadBookSource(bookId, format);
         if (cancelled || !mountRef.current) return;
 
-        const adapter: ReaderEngine =
-          format === 'epub'
-            ? new EpubReaderAdapter(mountRef.current)
-            : new PdfReaderAdapter(mountRef.current);
+        let adapter: ReaderEngine;
+        if (format === 'epub') {
+          const { EpubReaderAdapter } = await import('../../engine/epubAdapter');
+          if (cancelled || !mountRef.current) return;
+          adapter = new EpubReaderAdapter(mountRef.current);
+        } else {
+          const { PdfReaderAdapter } = await import('../../engine/pdfAdapter');
+          if (cancelled || !mountRef.current) return;
+          adapter = new PdfReaderAdapter(mountRef.current);
+        }
         engineRef.current = adapter;
         // Pre-seed settings so first render immediately uses the active theme & margins
         adapter.applySettings(settingsRef.current);
