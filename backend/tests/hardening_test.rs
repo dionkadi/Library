@@ -349,3 +349,136 @@ async fn authenticated_book_file_endpoint_streams_full_and_range() {
     let partial = range_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&partial[..], &epub[..16]);
 }
+
+#[tokio::test]
+async fn search_matches_chinese_substrings_and_custom_title() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "secret-key-32-bytes-long-for-tests".into(),
+    ));
+    let auth = AuthService::new(
+        pools.clone(),
+        "jwt-secret-key-with-at-least-32-chars".into(),
+        Some("boot".into()),
+    );
+    let admin = auth
+        .bootstrap_admin("boot", "admin", "a@e.com", "Password123!")
+        .await
+        .unwrap();
+    let inv = auth.create_invitation(&admin.id, "member", 24).await.unwrap();
+    let alice = auth
+        .register_with_invite(&inv, "alice", "alice@e.com", "Password123!")
+        .await
+        .unwrap();
+
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage.clone()));
+    let lib = LibraryService::new(
+        pools.clone(),
+        storage.clone(),
+        jobs.clone(),
+        200 * 1024 * 1024,
+        500 * 1024 * 1024,
+    );
+
+    // Seed a ready book owned by admin via the real upload + parse pipeline.
+    let epub = make_epub_bytes("纸页与光影");
+    let sha = hex::encode(Sha256::digest(&epub));
+    let init = lib
+        .upload_init(
+            &admin.id,
+            UploadInitInput {
+                sha256: sha.clone(),
+                format: "epub".into(),
+                size_bytes: epub.len() as u64,
+                filename: "paper.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let key = format!("books/{}/{}.epub", &sha[..2], sha);
+    storage
+        .put_bytes(&key, epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    let book_id = lib
+        .upload_complete(&admin.id, &init.file_id, "paper.epub")
+        .await
+        .unwrap();
+    assert!(jobs.run_once().await.unwrap());
+    lib.update_book(
+        &admin.id,
+        "admin",
+        &book_id,
+        Some("我的私人书名".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Another user's book must stay invisible to admin's search results.
+    let other_epub = make_epub_bytes("纸页秘密");
+    let other_sha = hex::encode(Sha256::digest(&other_epub));
+    let other_init = lib
+        .upload_init(
+            &alice.id,
+            UploadInitInput {
+                sha256: other_sha.clone(),
+                format: "epub".into(),
+                size_bytes: other_epub.len() as u64,
+                filename: "secret.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let other_key = format!("books/{}/{}.epub", &other_sha[..2], other_sha);
+    storage
+        .put_bytes(&other_key, other_epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    lib.upload_complete(&alice.id, &other_init.file_id, "secret.epub")
+        .await
+        .unwrap();
+    assert!(jobs.run_once().await.unwrap());
+
+    // < 3 chars: Chinese substring in shared title via LIKE fallback.
+    let title_hits = lib.search_fts(&admin.id, "纸页", "books").await.unwrap();
+    assert_eq!(title_hits.books.len(), 1);
+    assert_eq!(title_hits.books[0].book_id, book_id);
+
+    // < 3 chars: Chinese substring in custom_title.
+    let custom_hits = lib.search_fts(&admin.id, "私人", "books").await.unwrap();
+    assert_eq!(custom_hits.books.len(), 1);
+    assert_eq!(custom_hits.books[0].book_id, book_id);
+
+    // >= 3 chars: trigram FTS match on the shared title.
+    let long_hits = lib.search_fts(&admin.id, "纸页与", "books").await.unwrap();
+    assert_eq!(long_hits.books.len(), 1);
+    assert_eq!(long_hits.books[0].book_id, book_id);
+
+    // >= 3 chars: custom_title match still works via UNION LIKE branch.
+    let custom_long = lib.search_fts(&admin.id, "私人书", "books").await.unwrap();
+    assert_eq!(custom_long.books.len(), 1);
+    assert_eq!(custom_long.books[0].book_id, book_id);
+
+    // Ownership isolation: alice cannot see admin's private custom_title book.
+    let alice_hits = lib.search_fts(&alice.id, "私人", "books").await.unwrap();
+    assert!(alice_hits.books.is_empty());
+
+    // LIKE wildcards are escaped and do not match everything.
+    let percent_hits = lib.search_fts(&admin.id, "%", "books").await.unwrap();
+    assert!(percent_hits.books.is_empty());
+    let underscore_hits = lib.search_fts(&admin.id, "_", "books").await.unwrap();
+    assert!(underscore_hits.books.is_empty());
+
+    // Empty/whitespace query returns empty results.
+    let empty = lib.search_fts(&admin.id, "   ", "books").await.unwrap();
+    assert!(empty.books.is_empty());
+    assert!(empty.notes.is_empty());
+}

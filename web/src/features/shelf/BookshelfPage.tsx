@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
@@ -146,7 +146,9 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
     undefined as LocalUserBook[] | undefined,
   );
   const liveCached = useLiveQuery(() => localDb.cachedFiles.toArray(), [], []);
-  const [searchIds, setSearchIds] = useState<Set<string> | null>(null);
+  const [serverIds, setServerIds] = useState<Set<string> | null>(null);
+  const searchSeqRef = useRef(0);
+  const searchTimerRef = useRef<number | null>(null);
   const [filter, setFilter] = useState<string>('all');
   const [query, setQuery] = useState('');
   const [showUpload, setShowUpload] = useState(false);
@@ -158,31 +160,56 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
 
   const totalReadSeconds = books.reduce((sum, b) => sum + (b.total_read_seconds || 0), 0);
 
-  async function handleSearch() {
-    if (!query.trim()) {
-      setSearchIds(null);
-      return;
-    }
+  async function runServerSearch(q: string, seq: number) {
+    if (!q) return;
     try {
       const res = await apiClient.request<{ books: Array<{ book_id: string }> }>(
-        `/api/search?q=${encodeURIComponent(query)}&scope=books`,
+        `/api/search?q=${encodeURIComponent(q)}&scope=books`,
       );
-      setSearchIds(new Set(res.books.map((b) => b.book_id)));
+      if (searchSeqRef.current === seq) {
+        setServerIds(new Set(res.books.map((b) => b.book_id)));
+      }
     } catch {
-      // Offline fallback: local case-insensitive match
-      const q = query.trim().toLowerCase();
-      setSearchIds(
-        new Set(
-          books
-            .filter(
-              (b) =>
-                (b.custom_title || b.title).toLowerCase().includes(q) ||
-                b.authors_json.toLowerCase().includes(q),
-            )
-            .map((b) => b.book_id),
-        ),
-      );
+      // Offline or network failure: local title/author/custom_title filtering still applies.
+      if (searchSeqRef.current === seq) setServerIds(null);
     }
+  }
+
+  // Debounced server full-text search (title, description, notes) merged with
+  // instant local filtering. Local matches render immediately at 0ms latency.
+  useEffect(() => {
+    const q = query.trim();
+    const seq = ++searchSeqRef.current;
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+    setServerIds(null);
+    if (!q) return;
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      void runServerSearch(q, seq);
+    }, 220);
+    return () => {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+    };
+  }, [query]);
+
+  function handleSearch() {
+    const q = query.trim();
+    const seq = ++searchSeqRef.current;
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+    if (!q) {
+      setServerIds(null);
+      return;
+    }
+    void runServerSearch(q, seq);
   }
 
   async function handleTogglePin(book: LocalUserBook) {
@@ -215,9 +242,19 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
     }
   }
 
-  const visible = books
-    .filter((b) => (searchIds ? searchIds.has(b.book_id) : true))
-    .filter((b) => (filter === 'all' ? true : b.shelf_status === filter));
+  const trimmedQuery = query.trim().toLowerCase();
+  const visible = useMemo(() => {
+    return books
+      .filter((b) => (filter === 'all' ? true : b.shelf_status === filter))
+      .filter((b) => {
+        if (!trimmedQuery) return true;
+        const localMatch =
+          (b.custom_title ?? '').toLowerCase().includes(trimmedQuery) ||
+          (b.title ?? '').toLowerCase().includes(trimmedQuery) ||
+          (b.authors_json ?? '').toLowerCase().includes(trimmedQuery);
+        return localMatch || (serverIds?.has(b.book_id) ?? false);
+      });
+  }, [books, filter, trimmedQuery, serverIds]);
 
   return (
     <div data-testid="bookshelf-root" className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -298,11 +335,8 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
           <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-stone-400" />
           <input
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              if (!e.target.value.trim()) setSearchIds(null);
-            }}
-            onKeyDown={(e) => e.key === 'Enter' && void handleSearch()}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
             placeholder="搜索书名、作者…"
             className="w-full rounded-xl border border-stone-900/12 bg-white py-2 pl-8 pr-16 text-xs text-[#1C1917] outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:ring-2 focus:ring-[#A64B2A]/15"
           />
@@ -311,7 +345,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
               type="button"
               onClick={() => {
                 setQuery('');
-                setSearchIds(null);
+                setServerIds(null);
               }}
               aria-label="清除搜索"
               className="pressable absolute right-11 rounded p-1 text-stone-400 hover:text-stone-700"
@@ -321,7 +355,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
           )}
           <button
             type="button"
-            onClick={() => void handleSearch()}
+            onClick={handleSearch}
             className="pressable absolute right-1.5 rounded-lg bg-[#F2EDE4] px-2.5 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-300/60"
           >
             搜索
@@ -336,14 +370,14 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
             <BookOpen className="h-6 w-6" />
           </div>
           <h2 className="font-editorial text-lg font-medium text-[#1C1917]">
-            {searchIds ? '没有找到匹配的书籍' : '书架还是空的'}
+            {query.trim() ? '没有找到匹配的书籍' : '书架还是空的'}
           </h2>
           <p className="mt-1 max-w-xs text-xs text-stone-500">
-            {searchIds
+            {query.trim()
               ? '试试更换关键词，或清空筛选查看全部藏书。'
               : '支持上传 EPUB 与 PDF，直传云端并自动跨设备同步进度与划线笔记。'}
           </p>
-          {!searchIds && (
+          {!query.trim() && (
             <button
               type="button"
               onClick={() => setShowUpload(true)}

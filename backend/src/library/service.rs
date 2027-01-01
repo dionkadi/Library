@@ -407,42 +407,100 @@ impl LibraryService {
     }
 
     pub async fn search_fts(&self, user_id: &str, query: &str, scope: &str) -> Result<SearchResponse, AppError> {
-        let sanitized = query.replace('"', "\"\"");
-        let fts_expr = format!("\"{sanitized}\"");
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchResponse { books: vec![], notes: vec![] });
+        }
 
-        let books = if scope == "all" || scope == "books" {
-            sqlx::query_as::<_, SearchBookHit>(
-                "SELECT b.id AS book_id, b.title, b.authors_json
-                 FROM books_fts f
-                 JOIN books b ON b.rowid = f.rowid
-                 JOIN user_books ub ON ub.book_id = b.id
-                 WHERE ub.user_id = ?1 AND ub.deleted_at IS NULL AND books_fts MATCH ?2
-                 LIMIT 30",
-            )
-            .bind(user_id)
-            .bind(&fts_expr)
-            .fetch_all(&self.pools.read)
-            .await?
+        let like_pattern = format!("%{}%", escape_like(trimmed));
+        let use_fts = trimmed.chars().count() >= 3;
+        let fts_expr = format!("\"{}\"", trimmed.replace('"', "\"\""));
+        let include_books = scope == "all" || scope == "books";
+        let include_notes = scope == "all" || scope == "notes";
+
+        let books = if include_books {
+            if use_fts {
+                sqlx::query_as::<_, SearchBookHit>(
+                    "SELECT b.id AS book_id, b.title, b.authors_json
+                     FROM books_fts f
+                     JOIN books b ON b.rowid = f.rowid
+                     JOIN user_books ub ON ub.book_id = b.id
+                     WHERE ub.user_id = ?1 AND ub.deleted_at IS NULL AND books_fts MATCH ?2
+                     UNION
+                     SELECT b.id AS book_id, b.title, b.authors_json
+                     FROM user_books ub
+                     JOIN books b ON b.id = ub.book_id
+                     WHERE ub.user_id = ?1 AND ub.deleted_at IS NULL
+                       AND COALESCE(ub.custom_title, '') LIKE ?3 ESCAPE '\\'
+                     LIMIT 30",
+                )
+                .bind(user_id)
+                .bind(&fts_expr)
+                .bind(&like_pattern)
+                .fetch_all(&self.pools.read)
+                .await?
+            } else {
+                sqlx::query_as::<_, SearchBookHit>(
+                    "SELECT b.id AS book_id, b.title, b.authors_json
+                     FROM user_books ub
+                     JOIN books b ON b.id = ub.book_id
+                     WHERE ub.user_id = ?1 AND ub.deleted_at IS NULL
+                       AND (b.title LIKE ?2 ESCAPE '\\'
+                         OR b.authors_json LIKE ?2 ESCAPE '\\'
+                         OR COALESCE(ub.custom_title, '') LIKE ?2 ESCAPE '\\'
+                         OR COALESCE(b.description, '') LIKE ?2 ESCAPE '\\')
+                     LIMIT 30",
+                )
+                .bind(user_id)
+                .bind(&like_pattern)
+                .fetch_all(&self.pools.read)
+                .await?
+            }
         } else {
             vec![]
         };
 
-        let notes = if scope == "all" || scope == "notes" {
-            sqlx::query_as::<_, SearchNoteHit>(
-                "SELECT a.id AS annotation_id, a.book_id, a.quote_text, a.note_markdown
-                 FROM annotations_fts f
-                 JOIN annotations a ON a.rowid = f.rowid
-                 WHERE a.user_id = ?1 AND a.deleted_at IS NULL AND annotations_fts MATCH ?2
-                 LIMIT 50",
-            )
-            .bind(user_id)
-            .bind(&fts_expr)
-            .fetch_all(&self.pools.read)
-            .await?
+        let notes = if include_notes {
+            if use_fts {
+                sqlx::query_as::<_, SearchNoteHit>(
+                    "SELECT a.id AS annotation_id, a.book_id, a.quote_text, a.note_markdown
+                     FROM annotations_fts f
+                     JOIN annotations a ON a.rowid = f.rowid
+                     WHERE a.user_id = ?1 AND a.deleted_at IS NULL AND annotations_fts MATCH ?2
+                     LIMIT 50",
+                )
+                .bind(user_id)
+                .bind(&fts_expr)
+                .fetch_all(&self.pools.read)
+                .await?
+            } else {
+                sqlx::query_as::<_, SearchNoteHit>(
+                    "SELECT a.id AS annotation_id, a.book_id, a.quote_text, a.note_markdown
+                     FROM annotations a
+                     WHERE a.user_id = ?1 AND a.deleted_at IS NULL
+                       AND (a.quote_text LIKE ?2 ESCAPE '\\' OR a.note_markdown LIKE ?2 ESCAPE '\\')
+                     LIMIT 50",
+                )
+                .bind(user_id)
+                .bind(&like_pattern)
+                .fetch_all(&self.pools.read)
+                .await?
+            }
         } else {
             vec![]
         };
 
         Ok(SearchResponse { books, notes })
     }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
