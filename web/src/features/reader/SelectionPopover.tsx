@@ -17,12 +17,14 @@ export function SelectionPopover({
   anchor,
   onHighlight,
   onClose,
+  transformOrigin = 'bottom center',
 }: {
   bookId: string;
   quote: string;
   anchor: Anchor;
   onHighlight: (color: string, noteMarkdown?: string) => void;
   onClose?: () => void;
+  transformOrigin?: 'bottom center' | 'top center';
 }) {
   const [noteOpen, setNoteOpen] = useState(false);
   const [selectedColor, setSelectedColor] = useState('yellow');
@@ -47,7 +49,7 @@ export function SelectionPopover({
   return (
     <div
       className="popover-surface rounded-2xl border border-white/10 bg-[#1C1917]/95 p-2 text-xs text-[#FAF8F4] shadow-2xl shadow-black/35 backdrop-blur-md"
-      style={{ transformOrigin: 'bottom center' }}
+      style={{ transformOrigin }}
     >
       <div className="flex items-center gap-1.5">
         {/* Highlight color swatches */}

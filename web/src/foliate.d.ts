@@ -8,6 +8,12 @@ declare module 'foliate-js/view.js' {
     height: number;
   }
 
+  export interface FoliateTocItem {
+    label?: string;
+    href?: string;
+    subitems?: FoliateTocItem[] | null;
+  }
+
   export interface FoliateLocation {
     fraction?: number;
     cfi?: string;
@@ -34,7 +40,7 @@ declare module 'foliate-js/view.js' {
 
   export class View extends HTMLElement {
     book?: {
-      toc?: Array<{ label?: string; href: string }>;
+      toc?: FoliateTocItem[];
       sections: Array<{ id: string; linear?: string }>;
     };
     renderer: HTMLElement & {

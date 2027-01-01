@@ -142,13 +142,76 @@ body {
   }
 }
 
-/* Slide-Over Drawer (iOS drawer curve) */
+/* Slide-Over Drawers (iOS drawer curve, right and left variants) */
 .drawer-surface {
   transform: translateX(0);
   transition: transform 320ms var(--ease-drawer);
   @starting-style {
     transform: translateX(100%);
   }
+}
+
+.drawer-surface-left {
+  transform: translateX(0);
+  transition: transform 320ms var(--ease-drawer);
+  @starting-style {
+    transform: translateX(-100%);
+  }
+}
+
+/* Desktop Fine-Pointer Edge Page-Turn Rails */
+.reader-edge-rail {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .reader-edge-rail {
+    pointer-events: auto;
+  }
+  .reader-edge-rail:hover,
+  .reader-edge-rail:focus-visible {
+    opacity: 1;
+  }
+}
+
+/* Reader Scrubber Range Input */
+.reader-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.reader-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #a64b2a;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 140ms var(--ease-out);
+}
+
+.reader-scrubber:active::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+.reader-scrubber::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #a64b2a;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 140ms var(--ease-out);
+}
+
+.reader-scrubber:active::-moz-range-thumb {
+  transform: scale(1.2);
 }
 
 /* Spatial Toast & Sync Banner (interruptible CSS transition) */
@@ -205,6 +268,7 @@ body {
   .modal-panel,
   .popover-surface,
   .drawer-surface,
+  .drawer-surface-left,
   .toast-pill {
     transform: none;
     transition: opacity 180ms ease;
@@ -214,6 +278,7 @@ body {
     .modal-panel,
     .popover-surface,
     .drawer-surface,
+    .drawer-surface-left,
     .toast-pill {
       transform: none;
       opacity: 0;

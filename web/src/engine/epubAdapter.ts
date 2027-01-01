@@ -1,7 +1,14 @@
 import 'foliate-js/view.js';
-import type { View, FoliateLocation } from 'foliate-js/view.js';
+import type { View, FoliateLocation, FoliateTocItem } from 'foliate-js/view.js';
 import { Overlayer } from 'foliate-js/overlayer.js';
-import type { Anchor, ReaderEngine, ReaderSettings, ReaderSelectionEvent } from './types';
+import type {
+  Anchor,
+  ReaderEngine,
+  ReaderSettings,
+  ReaderSelectionEvent,
+  RelocateMeta,
+  TocEntry,
+} from './types';
 import { findQuoteOffsets } from './cfiFallback';
 import { themeHighlightColor } from './colors';
 import { rangeFromTextOffsets } from './textRange';
@@ -22,8 +29,24 @@ interface DrawAnnotationDetail {
   range?: Range;
 }
 
+function flattenToc(items: FoliateTocItem[] | undefined, depth = 0, out: TocEntry[] = []): TocEntry[] {
+  if (!items) return out;
+  for (const item of items) {
+    const label = (item.label ?? '').trim();
+    const href = item.href ?? '';
+    if (label && href) {
+      out.push({ label, href, depth });
+    }
+    if (item.subitems?.length) {
+      flattenToc(item.subitems, depth + 1, out);
+    }
+  }
+  return out;
+}
+
 export class EpubReaderAdapter implements ReaderEngine {
   private view: View | null = null;
+  private toc: TocEntry[] = [];
   private annotations: EpubAnnotationInput[] = [];
   private previousAnnotations: EpubAnnotationInput[] = [];
   private annotationsLoaded = false;
@@ -32,8 +55,9 @@ export class EpubReaderAdapter implements ReaderEngine {
   private currentDocs = new Map<number, Document>();
   private attachedDocs = new Map<Document, () => void>();
   private settings: ReaderSettings | null = null;
-  private relocateCb: ((anchor: Anchor, percentage: number) => void) | null = null;
+  private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
+  private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
 
   constructor(private readonly mountTo: HTMLElement) {}
 
@@ -49,7 +73,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       if (!detail) return;
       this.currentSectionIndex = detail.index;
       this.currentDocs.set(detail.index, detail.doc);
-      this.attachSelectionListeners(detail.doc);
+      this.attachDocListeners(detail.doc);
 
       // Block scripts in EPUB documents as a second line of defense beside CSP
       try {
@@ -75,9 +99,14 @@ export class EpubReaderAdapter implements ReaderEngine {
       }
       if (!this.relocateCb) return;
       const fraction = detail.fraction ?? 0;
+      const meta: RelocateMeta = {
+        chapterLabel: detail.tocItem?.label?.trim() || undefined,
+        chapterHref: detail.tocItem?.href || undefined,
+      };
       this.relocateCb(
         { type: 'epub-cfi', cfi: detail.cfi ?? '', percentage: fraction },
         fraction,
+        meta,
       );
     });
 
@@ -85,7 +114,6 @@ export class EpubReaderAdapter implements ReaderEngine {
       const detail = (ev as CustomEvent<{ index: number }>).detail;
       if (!detail) return;
       const { index } = detail;
-      // `create-overlay` fires before paginator assigns its current view reference.
       window.setTimeout(() => {
         this.applyAnnotationsToIndex(index);
       }, 0);
@@ -101,6 +129,7 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.annotationsLoaded = false;
 
     await view.open(source);
+    this.toc = flattenToc(view.book?.toc);
     if (this.settings) {
       this.applySettings(this.settings);
     }
@@ -128,15 +157,74 @@ export class EpubReaderAdapter implements ReaderEngine {
     });
   }
 
-  private attachSelectionListeners(doc: Document) {
+  getToc(): TocEntry[] {
+    return this.toc;
+  }
+
+  async goToHref(href: string): Promise<void> {
+    if (!this.view || !href) return;
+    await this.view.goTo(href);
+  }
+
+  async goToFraction(fraction: number): Promise<void> {
+    if (!this.view) return;
+    await this.view.goToFraction(Math.max(0, Math.min(1, fraction)));
+  }
+
+  clearSelection(): void {
+    for (const doc of this.currentDocs.values()) {
+      try {
+        doc.getSelection()?.removeAllRanges();
+      } catch {
+        // ignore detached documents
+      }
+    }
+  }
+
+  private attachDocListeners(doc: Document) {
     if (this.attachedDocs.has(doc)) return;
+    let pointerDownPos: { x: number; y: number; time: number } | null = null;
+
     const handleSelection = () => {
       window.setTimeout(() => this.emitSelection(doc), 0);
     };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      pointerDownPos = { x: e.clientX, y: e.clientY, time: Date.now() };
+    };
+
+    const handleClick = (e: MouseEvent) => {
+      if (!this.tapCb) return;
+      // Do not hijack link clicks or interactive elements inside EPUBs
+      const target = e.target as Element | null;
+      if (target?.closest('a, button, input, summary, details, video, audio')) return;
+
+      // Ignore drags / text selection completions
+      const sel = doc.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      if (pointerDownPos) {
+        const dx = Math.abs(e.clientX - pointerDownPos.x);
+        const dy = Math.abs(e.clientY - pointerDownPos.y);
+        if (dx > 8 || dy > 8) return;
+      }
+
+      const frameRect = (doc.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
+      const viewportX = e.clientX + (frameRect?.left ?? 0);
+      const ratio = window.innerWidth > 0 ? viewportX / window.innerWidth : 0.5;
+      const zone: 'left' | 'center' | 'right' =
+        ratio < 0.24 ? 'left' : ratio > 0.76 ? 'right' : 'center';
+      this.tapCb(zone);
+    };
+
+    doc.addEventListener('pointerdown', handlePointerDown);
+    doc.addEventListener('click', handleClick);
     doc.addEventListener('mouseup', handleSelection);
     doc.addEventListener('touchend', handleSelection);
     doc.addEventListener('keyup', handleSelection);
     this.attachedDocs.set(doc, () => {
+      doc.removeEventListener('pointerdown', handlePointerDown);
+      doc.removeEventListener('click', handleClick);
       doc.removeEventListener('mouseup', handleSelection);
       doc.removeEventListener('touchend', handleSelection);
       doc.removeEventListener('keyup', handleSelection);
@@ -221,16 +309,61 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.settings = settings;
     const renderer = this.view?.renderer;
     if (!renderer) return;
+
     const theme = {
-      light: { bg: '#ffffff', fg: '#111827' },
-      sepia: { bg: '#f5ecd9', fg: '#3b2f2f' },
-      dark: { bg: '#1f2937', fg: '#e5e7eb' },
-      oled: { bg: '#000000', fg: '#f3f4f6' },
+      light: { bg: '#ffffff', fg: '#1c1917', link: '#a64b2a', imgFilter: 'none' },
+      sepia: { bg: '#f5ecd9', fg: '#3b2f2f', link: '#9a4122', imgFilter: 'sepia(8%)' },
+      dark: { bg: '#1b1f27', fg: '#e2e6ed', link: '#e29578', imgFilter: 'brightness(0.88)' },
+      oled: { bg: '#000000', fg: '#e5e7eb', link: '#e29578', imgFilter: 'brightness(0.85)' },
     }[settings.theme];
+
+    const widthPx =
+      settings.pageWidth === 'narrow' ? '560px' : settings.pageWidth === 'wide' ? '820px' : '680px';
+    const fontFamilyCss =
+      settings.fontFamily === 'serif'
+        ? 'font-family: "Iowan Old Style", "New York", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif !important;'
+        : settings.fontFamily === 'sans'
+          ? 'font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif !important;'
+          : '';
+
     renderer.setAttribute('flow', settings.flow);
+    renderer.setAttribute('max-inline-size', widthPx);
+    renderer.setAttribute('gap', '6%');
+    renderer.setAttribute('margin', settings.flow === 'scrolled' ? '32px' : '44px');
+
     renderer.setStyles?.(
-      `html { font-size: ${settings.fontSize}px; line-height: ${settings.lineHeight}; background: ${theme.bg}; color: ${theme.fg}; }
-       body { background: ${theme.bg}; color: ${theme.fg}; }`,
+      `html {
+         font-size: ${settings.fontSize}px !important;
+         line-height: ${settings.lineHeight} !important;
+         background: ${theme.bg} !important;
+         color: ${theme.fg} !important;
+         -webkit-font-smoothing: antialiased;
+         text-rendering: optimizeLegibility;
+         ${fontFamilyCss}
+       }
+       body {
+         background: ${theme.bg} !important;
+         color: ${theme.fg} !important;
+         ${fontFamilyCss}
+       }
+       p {
+         line-height: ${settings.lineHeight} !important;
+         text-align: justify;
+         hanging-punctuation: first allow-end;
+       }
+       a:link, a:visited {
+         color: ${theme.link} !important;
+         text-decoration-thickness: 1px;
+         text-underline-offset: 2px;
+       }
+       img, svg {
+         max-width: 100% !important;
+         height: auto !important;
+         filter: ${theme.imgFilter};
+       }
+       ::selection {
+         background: rgba(166, 75, 42, 0.24);
+       }`,
     );
   }
 
@@ -312,12 +445,16 @@ export class EpubReaderAdapter implements ReaderEngine {
     }
   }
 
-  onRelocate(cb: (anchor: Anchor, percentage: number) => void): void {
+  onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void {
     this.relocateCb = cb;
   }
 
   onSelect(cb: (ev: ReaderSelectionEvent) => void): void {
     this.selectCb = cb;
+  }
+
+  onTap(cb: (zone: 'left' | 'center' | 'right') => void): void {
+    this.tapCb = cb;
   }
 
   destroy(): void {
@@ -329,5 +466,6 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.view = null;
     this.relocateCb = null;
     this.selectCb = null;
+    this.tapCb = null;
   }
 }

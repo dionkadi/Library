@@ -7,6 +7,22 @@ export interface ReaderSettings {
   theme: 'light' | 'sepia' | 'dark' | 'oled';
   fontSize: number;
   lineHeight: number;
+  fontFamily?: 'serif' | 'sans' | 'publisher';
+  pageWidth?: 'narrow' | 'medium' | 'wide';
+}
+
+export interface TocEntry {
+  label: string;
+  href: string;
+  depth: number;
+  page?: number;
+}
+
+export interface RelocateMeta {
+  chapterLabel?: string;
+  chapterHref?: string;
+  page?: number;
+  pageCount?: number;
 }
 
 export interface ReaderSelectionEvent {
@@ -28,11 +44,18 @@ export interface ReaderAction {
 export interface ReaderEngine {
   open(source: File | string, initialAnchor?: Anchor | null): Promise<void>;
   goTo(anchor: Anchor): Promise<void>;
+  goToHref?(href: string): Promise<void>;
+  goToFraction?(fraction: number): Promise<void>;
+  getToc?(): TocEntry[];
   next(): Promise<void>;
   prev(): Promise<void>;
   applySettings(settings: ReaderSettings): void;
-  renderAnnotations(annotations: Array<{ id: string; anchor: Anchor; color: string; quote: string; prefix: string; suffix: string }>): void;
-  onRelocate(cb: (anchor: Anchor, percentage: number) => void): void;
+  renderAnnotations(
+    annotations: Array<{ id: string; anchor: Anchor; color: string; quote: string; prefix: string; suffix: string }>,
+  ): void;
+  onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void;
   onSelect(cb: (ev: ReaderSelectionEvent) => void): void;
+  onTap?(cb: (zone: 'left' | 'center' | 'right') => void): void;
+  clearSelection?(): void;
   destroy(): void;
 }

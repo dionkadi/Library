@@ -1,5 +1,12 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import type { Anchor, ReaderEngine, ReaderSettings, ReaderSelectionEvent } from './types';
+import type {
+  Anchor,
+  ReaderEngine,
+  ReaderSettings,
+  ReaderSelectionEvent,
+  RelocateMeta,
+  TocEntry,
+} from './types';
 import { configurePdfWorker } from './pdfjsSetup';
 import { themeHighlightColor } from './colors';
 
@@ -26,14 +33,16 @@ export class PdfReaderAdapter implements ReaderEngine {
   private pageCount = 0;
   private scale = 1.25;
   private annotations: PdfAnnotationInput[] = [];
-  private relocateCb: ((anchor: Anchor, percentage: number) => void) | null = null;
+  private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
+  private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
   private renderGeneration = 0;
   private selectionCleanup: (() => void) | null = null;
+  private pageClickCleanup: (() => void) | null = null;
 
   constructor(private readonly mountTo: HTMLElement) {
     this.pageEl = document.createElement('div');
-    this.pageEl.className = 'pdf-page relative mx-auto my-4 shadow-lg bg-white';
+    this.pageEl.className = 'pdf-page relative mx-auto my-14 rounded-sm bg-white shadow-xl shadow-black/10 ring-1 ring-black/[0.06]';
     this.pageEl.style.position = 'relative';
 
     this.canvas = document.createElement('canvas');
@@ -52,6 +61,18 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.highlightSvg.style.height = '100%';
     this.highlightSvg.style.pointerEvents = 'none';
     this.pageEl.append(this.highlightSvg);
+
+    const onClick = (e: MouseEvent) => {
+      if (!this.tapCb) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      const ratio = window.innerWidth > 0 ? e.clientX / window.innerWidth : 0.5;
+      const zone: 'left' | 'center' | 'right' =
+        ratio < 0.24 ? 'left' : ratio > 0.76 ? 'right' : 'center';
+      this.tapCb(zone);
+    };
+    this.pageEl.addEventListener('click', onClick);
+    this.pageClickCleanup = () => this.pageEl.removeEventListener('click', onClick);
 
     mountTo.replaceChildren(this.pageEl);
   }
@@ -72,6 +93,36 @@ export class PdfReaderAdapter implements ReaderEngine {
         ? Math.min(initialAnchor.page, this.pageCount)
         : 1;
     await this.renderPage(startPage);
+  }
+
+  getToc(): TocEntry[] {
+    if (this.pageCount <= 0) return [];
+    const step = this.pageCount > 40 ? Math.ceil(this.pageCount / 25) : 1;
+    const entries: TocEntry[] = [];
+    for (let p = 1; p <= this.pageCount; p += step) {
+      entries.push({ label: `第 ${p} 页`, href: `page:${p}`, depth: 0, page: p });
+    }
+    return entries;
+  }
+
+  async goToHref(href: string): Promise<void> {
+    if (href.startsWith('page:')) {
+      const p = Number(href.slice(5));
+      if (Number.isFinite(p) && p >= 1 && p <= this.pageCount) {
+        await this.renderPage(p);
+      }
+    }
+  }
+
+  async goToFraction(fraction: number): Promise<void> {
+    if (this.pageCount <= 0) return;
+    const clamped = Math.max(0, Math.min(1, fraction));
+    const targetPage = Math.max(1, Math.min(this.pageCount, Math.round(clamped * (this.pageCount - 1)) + 1));
+    await this.renderPage(targetPage);
+  }
+
+  clearSelection(): void {
+    window.getSelection()?.removeAllRanges();
   }
 
   private async renderPage(pageNumber: number): Promise<void> {
@@ -136,7 +187,15 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.currentPage = pageNumber;
     this.redrawHighlights();
     const pct = this.pageCount > 1 ? (pageNumber - 1) / (this.pageCount - 1) : 1;
-    this.relocateCb?.({ type: 'pdf-rect', page: pageNumber, rects: [] }, pct);
+    this.relocateCb?.(
+      { type: 'pdf-rect', page: pageNumber, rects: [] },
+      pct,
+      {
+        chapterLabel: `第 ${pageNumber} / ${this.pageCount} 页`,
+        page: pageNumber,
+        pageCount: this.pageCount,
+      },
+    );
   }
 
   private bindSelection() {
@@ -257,7 +316,7 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.redrawHighlights();
   }
 
-  onRelocate(cb: (anchor: Anchor, percentage: number) => void): void {
+  onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void {
     this.relocateCb = cb;
   }
 
@@ -269,10 +328,15 @@ export class PdfReaderAdapter implements ReaderEngine {
     }
   }
 
+  onTap(cb: (zone: 'left' | 'center' | 'right') => void): void {
+    this.tapCb = cb;
+  }
+
   destroy(): void {
     this.renderGeneration++;
     this.textLayer?.cancel();
     this.selectionCleanup?.();
+    this.pageClickCleanup?.();
     void this.loadingTask?.destroy();
     this.loadingTask = null;
     this.pdf = null;
