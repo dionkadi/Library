@@ -32,7 +32,7 @@ import { SelectionPopover } from './SelectionPopover';
 import { SyncBanner } from './SyncBanner';
 import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
-import { PageFlipOverlay, type PageFlipState } from './PageFlipOverlay';
+import { PageFlipOverlay, type PageFlipHandle } from './PageFlipOverlay';
 import { HoldActionButton } from '../../components/HoldActionButton';
 import { toast } from '../../components/Toast';
 import { v7 as uuidv7 } from 'uuid';
@@ -49,14 +49,6 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   columns: 'auto',
   pageAnimation: 'flip',
 };
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
-}
 
 function isCoarsePointerDevice(): boolean {
   return (
@@ -160,8 +152,16 @@ export function ReaderPage({
   const settingsRef = useRef<ReaderSettings>(loadReaderSettings());
   const selectionRef = useRef<ReaderSelectionEvent | null>(null);
   const bookFormatRef = useRef<'epub' | 'pdf'>('epub');
-  const flipSeqRef = useRef(0);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pageFlipRef = useRef<PageFlipHandle | null>(null);
+  const lastTurnAtRef = useRef(0);
+  const touchDragRef = useRef<{
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastT: number;
+    vx: number;
+    dragging: boolean;
+  } | null>(null);
 
   const [bookTitle, setBookTitle] = useState<string>('');
   const [bookFormat, setBookFormat] = useState<'epub' | 'pdf'>('epub');
@@ -172,7 +172,6 @@ export function ReaderPage({
   const [progressPct, setProgressPct] = useState(0);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const [returnSpot, setReturnSpot] = useState<{ anchor: Anchor; pct: number } | null>(null);
-  const [pageFlip, setPageFlip] = useState<PageFlipState | null>(null);
 
   const [chromeVisible, setChromeVisible] = useState(true);
   const [tocOpen, setTocOpen] = useState(false);
@@ -200,22 +199,25 @@ export function ReaderPage({
     };
   }, [settings.theme]);
 
-  const triggerPageTurn = useCallback((dir: 1 | -1) => {
+  const triggerPageTurn = useCallback((dir: 1 | -1, opts?: { instant?: boolean }) => {
     const cur = settingsRef.current;
     const anim = cur.pageAnimation ?? 'flip';
     const isPaginated = cur.flow === 'paginated' || bookFormatRef.current === 'pdf';
-    if (anim === 'flip' && isPaginated && !prefersReducedMotion()) {
-      setPageFlip({ id: ++flipSeqRef.current, dir });
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const isRapid = now - lastTurnAtRef.current < 130;
+    lastTurnAtRef.current = now;
+
+    if (opts?.instant || isRapid) {
+      pageFlipRef.current?.cancel();
+    } else if (anim === 'flip' && isPaginated) {
+      pageFlipRef.current?.playTurn(dir);
     }
+
     if (dir === 1) {
       void engineRef.current?.next();
     } else {
       void engineRef.current?.prev();
     }
-  }, []);
-
-  const handleFlipDone = useCallback((id: number) => {
-    setPageFlip((cur) => (cur?.id === id ? null : cur));
   }, []);
 
   function updateSettings(patch: Partial<ReaderSettings>) {
@@ -391,10 +393,10 @@ export function ReaderPage({
       }
       if (e.key === 'ArrowRight' || e.key === ' ') {
         e.preventDefault();
-        triggerPageTurn(1);
+        triggerPageTurn(1, { instant: e.repeat });
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        triggerPageTurn(-1);
+        triggerPageTurn(-1, { instant: e.repeat });
       } else if (e.key === 'Escape') {
         setTocOpen(false);
         setSettingsOpen(false);
@@ -932,19 +934,68 @@ export function ReaderPage({
       <div
         className="relative flex-1 overflow-auto"
         onTouchStart={(e) => {
-          if (bookFormat !== 'pdf' || e.touches.length !== 1) return;
-          touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          if (bookFormat !== 'pdf' || e.touches.length !== 1 || selectionRef.current) return;
+          const t = e.touches[0];
+          const now = e.timeStamp || Date.now();
+          touchDragRef.current = {
+            startX: t.clientX,
+            startY: t.clientY,
+            lastX: t.clientX,
+            lastT: now,
+            vx: 0,
+            dragging: false,
+          };
+        }}
+        onTouchMove={(e) => {
+          const drag = touchDragRef.current;
+          if (!drag || bookFormat !== 'pdf' || e.touches.length !== 1 || selectionRef.current) return;
+          const t = e.touches[0];
+          const dx = t.clientX - drag.startX;
+          const dy = t.clientY - drag.startY;
+          const now = e.timeStamp || Date.now();
+          const dt = Math.max(1, now - drag.lastT);
+          drag.vx = (t.clientX - drag.lastX) / dt;
+          drag.lastX = t.clientX;
+          drag.lastT = now;
+
+          if (!drag.dragging) {
+            if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+              drag.dragging = true;
+            } else if (Math.abs(dy) > 14) {
+              touchDragRef.current = null;
+              return;
+            }
+          }
+          if (drag.dragging && (settingsRef.current.pageAnimation ?? 'flip') === 'flip') {
+            pageFlipRef.current?.updateDrag(dx, window.innerWidth);
+          }
         }}
         onTouchEnd={(e) => {
-          if (bookFormat !== 'pdf' || !touchStartRef.current || selectionRef.current) return;
-          const touch = e.changedTouches[0];
-          const dx = touch.clientX - touchStartRef.current.x;
-          const dy = touch.clientY - touchStartRef.current.y;
-          touchStartRef.current = null;
-          if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-            setSettingsOpen(false);
-            triggerPageTurn(dx < 0 ? 1 : -1);
+          const drag = touchDragRef.current;
+          touchDragRef.current = null;
+          if (!drag || bookFormat !== 'pdf' || selectionRef.current) return;
+          const t = e.changedTouches[0];
+          const dx = t.clientX - drag.startX;
+          const vw = window.innerWidth || 390;
+          const commitByDist = Math.abs(dx) > vw * 0.22;
+          const commitByVel = Math.abs(drag.vx) > 0.35 && Math.abs(dx) > 28;
+          const commitDir: 1 | -1 | 0 =
+            drag.dragging && (commitByDist || commitByVel) ? (dx < 0 ? 1 : -1) : 0;
+
+          if (drag.dragging && (settingsRef.current.pageAnimation ?? 'flip') === 'flip') {
+            pageFlipRef.current?.finishDrag(commitDir, dx, vw);
           }
+          if (commitDir !== 0) {
+            setSettingsOpen(false);
+            if (commitDir === 1) void engineRef.current?.next();
+            else void engineRef.current?.prev();
+          }
+        }}
+        onTouchCancel={() => {
+          if (touchDragRef.current?.dragging) {
+            pageFlipRef.current?.cancel();
+          }
+          touchDragRef.current = null;
         }}
       >
         {loading && (
@@ -966,12 +1017,11 @@ export function ReaderPage({
         )}
         <div ref={mountRef} className="h-full w-full select-text" />
 
-        {/* Physical 3D Paper Page-Turn Overlay */}
+        {/* Optical GPU Paper-Peel Overlay (WAAPI + Live Touch Drag Handoff) */}
         <PageFlipOverlay
-          flip={pageFlip}
+          ref={pageFlipRef}
           theme={settings.theme}
           spread={showCenterSpine}
-          onDone={handleFlipDone}
         />
 
         {/* Subtle Center Book-Spine Crease for Two-Page Open-Book Spread */}

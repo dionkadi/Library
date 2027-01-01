@@ -77,11 +77,11 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let headers = res.headers_mut();
     headers.insert("X-Robots-Tag", HeaderValue::from_static("noindex, nofollow"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; frame-src 'self' blob:; connect-src 'self' https://*.r2.cloudflarestorage.com;",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; frame-src 'self' blob:; frame-ancestors 'self'; connect-src 'self' https://*.r2.cloudflarestorage.com;",
         ),
     );
     res

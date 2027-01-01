@@ -12,6 +12,7 @@ import type {
 import { findQuoteOffsets } from './cfiFallback';
 import { themeHighlightColor } from './colors';
 import { rangeFromTextOffsets } from './textRange';
+import { convertXhtmlToHtml } from './xhtmlToHtml';
 
 export interface EpubAnnotationInput {
   id: string;
@@ -149,6 +150,26 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.annotationsLoaded = false;
 
     await view.open(source);
+
+    // Rewrite `application/xhtml+xml` chapter blobs to `text/html; charset=utf-8` before
+    // foliate-js creates blob URLs. Mobile browsers (iOS Safari / WKWebView / Quark / UC)
+    // often refuse to render `application/xhtml+xml` blob URLs inside sandboxed iframes
+    // and instead pop up a `.xhtml` file download dialog.
+    const bookWithTransform = view.book as unknown as { transformTarget?: EventTarget } | undefined;
+    bookWithTransform?.transformTarget?.addEventListener('data', (ev: Event) => {
+      const detail = (ev as CustomEvent<{ data: unknown; type: unknown; name?: string }>).detail;
+      if (!detail) return;
+      const mime = typeof detail.type === 'string' ? detail.type.toLowerCase() : '';
+      if (mime === 'application/xhtml+xml' || mime.startsWith('application/xhtml+xml;')) {
+        detail.type = 'text/html; charset=utf-8';
+        detail.data = Promise.resolve(detail.data).then(async (raw) => {
+          if (typeof raw === 'string') return convertXhtmlToHtml(raw);
+          if (raw instanceof Blob) return convertXhtmlToHtml(await raw.text());
+          return raw;
+        });
+      }
+    });
+
     this.toc = flattenToc(view.book?.toc);
     if (this.settings) {
       this.applySettings(this.settings);

@@ -277,157 +277,15 @@ body {
   }
 }
 
-/* Realistic 3D Physical Paper Page-Turn Animation */
-.paper-flip-stage {
-  perspective: 2200px;
-  perspective-origin: 50% 50%;
+/* GPU-composited Paper-Peel Layer Hints (driven by WAAPI + finger touch) */
+.page-peel-stage {
+  contain: layout style paint;
 }
 
-.paper-leaf {
-  transform-style: preserve-3d;
+.page-peel-layer {
   will-change: transform, opacity;
-}
-
-.paper-leaf-face,
-.paper-leaf-back {
   backface-visibility: hidden;
   -webkit-backface-visibility: hidden;
-}
-
-.paper-leaf-back {
-  transform: rotateY(180deg);
-}
-
-/* Two-Page Spread: Right leaf flips over center spine onto left page */
-.paper-leaf-spread-next {
-  animation: paper-spread-next 420ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
-}
-
-.paper-leaf-spread-prev {
-  animation: paper-spread-prev 420ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
-}
-
-/* Single-Page (Mobile / 1-Column PC): Leaf lifts from right edge over left spine */
-.paper-leaf-single-next {
-  animation: paper-single-next 380ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
-}
-
-.paper-leaf-single-prev {
-  animation: paper-single-prev 380ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
-}
-
-.paper-cast-next {
-  animation: paper-shadow-next 400ms cubic-bezier(0.23, 1, 0.32, 1) forwards;
-}
-
-.paper-cast-prev {
-  animation: paper-shadow-prev 400ms cubic-bezier(0.23, 1, 0.32, 1) forwards;
-}
-
-@keyframes paper-spread-next {
-  0% {
-    transform: rotateY(0deg);
-    opacity: 0.96;
-  }
-  50% {
-    transform: rotateY(-92deg);
-    opacity: 1;
-  }
-  88% {
-    transform: rotateY(-168deg);
-    opacity: 0.9;
-  }
-  100% {
-    transform: rotateY(-176deg);
-    opacity: 0;
-  }
-}
-
-@keyframes paper-spread-prev {
-  0% {
-    transform: rotateY(0deg);
-    opacity: 0.96;
-  }
-  50% {
-    transform: rotateY(92deg);
-    opacity: 1;
-  }
-  88% {
-    transform: rotateY(168deg);
-    opacity: 0.9;
-  }
-  100% {
-    transform: rotateY(176deg);
-    opacity: 0;
-  }
-}
-
-@keyframes paper-single-next {
-  0% {
-    transform: rotateY(0deg) translateZ(0);
-    opacity: 0.95;
-  }
-  45% {
-    transform: rotateY(-54deg) translateZ(8px);
-    opacity: 0.98;
-  }
-  85% {
-    transform: rotateY(-98deg) translateZ(0);
-    opacity: 0.65;
-  }
-  100% {
-    transform: rotateY(-108deg) translateZ(0);
-    opacity: 0;
-  }
-}
-
-@keyframes paper-single-prev {
-  0% {
-    transform: rotateY(-104deg) translateZ(0);
-    opacity: 0.25;
-  }
-  35% {
-    transform: rotateY(-56deg) translateZ(8px);
-    opacity: 0.94;
-  }
-  85% {
-    transform: rotateY(-6deg) translateZ(0);
-    opacity: 0.85;
-  }
-  100% {
-    transform: rotateY(0deg) translateZ(0);
-    opacity: 0;
-  }
-}
-
-@keyframes paper-shadow-next {
-  0% {
-    opacity: 0.35;
-    transform: translateX(30%);
-  }
-  55% {
-    opacity: 0.45;
-    transform: translateX(-8%);
-  }
-  100% {
-    opacity: 0;
-    transform: translateX(-55%);
-  }
-}
-
-@keyframes paper-shadow-prev {
-  0% {
-    opacity: 0.35;
-    transform: translateX(-30%);
-  }
-  55% {
-    opacity: 0.45;
-    transform: translateX(8%);
-  }
-  100% {
-    opacity: 0;
-    transform: translateX(55%);
-  }
 }
 
 /* Reduced Motion Accessibility */
@@ -450,10 +308,6 @@ body {
   .toast-pill {
     transform: none;
     transition: opacity 180ms ease;
-  }
-
-  .paper-flip-stage {
-    display: none;
   }
 
   @starting-style {
