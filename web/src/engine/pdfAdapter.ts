@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type {
   Anchor,
   AnnotationScreenRect,
+  PageSnapshot,
   ReaderEngine,
   ReaderSettings,
   ReaderSelectionEvent,
@@ -115,9 +116,19 @@ export class PdfReaderAdapter implements ReaderEngine {
       if (!this.tapCb) return;
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
-      const ratio = window.innerWidth > 0 ? e.clientX / window.innerWidth : 0.5;
-      const zone: 'left' | 'center' | 'right' =
-        ratio < 0.22 ? 'left' : ratio > 0.78 ? 'right' : 'center';
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const xRatio = e.clientX / vw;
+      const yRatio = e.clientY / vh;
+      const isMobile = vw < 768;
+      let zone: 'left' | 'center' | 'right';
+      if (isMobile) {
+        if (xRatio < 0.3) zone = 'left';
+        else if (xRatio > 0.7 || yRatio > 0.76 || yRatio < 0.24) zone = 'right';
+        else zone = 'center';
+      } else {
+        zone = xRatio < 0.22 ? 'left' : xRatio > 0.78 ? 'right' : 'center';
+      }
       this.tapCb(zone);
     };
 
@@ -336,6 +347,30 @@ export class PdfReaderAdapter implements ReaderEngine {
 
   clearSelection(): void {
     window.getSelection()?.removeAllRanges();
+  }
+
+  capturePageSnapshot(): PageSnapshot | null {
+    if (!this.pdf || this.canvas.width <= 0 || this.canvas.height <= 0) return null;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const clone = document.createElement('canvas');
+    clone.width = this.canvas.width;
+    clone.height = this.canvas.height;
+    const ctx = clone.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(this.canvas, 0, 0);
+    return {
+      kind: 'pdf-canvas',
+      canvas: clone,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      },
+      filter: this.canvas.style.filter || 'none',
+      bg: getReaderThemeStyle(this.theme).bg,
+    };
   }
 
   private playPageTransition(dir: 1 | -1 | 0) {

@@ -15,6 +15,7 @@ import { ReadingSessionTracker } from '../../sync/timer';
 import type {
   Anchor,
   AnnotationScreenRect,
+  PageSnapshot,
   ReaderEngine,
   ReaderFootnoteEvent,
   ReaderSelectionEvent,
@@ -78,7 +79,14 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   pageAnimation: 'flip',
   keepAwake: false,
   textAlign: 'justify',
+  brightness: 1,
 };
+
+function formatClockHHMM(date = new Date()): string {
+  const h = String(date.getHours()).padStart(2, '0');
+  const m = String(date.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
 
 function isCoarsePointerDevice(): boolean {
   return (
@@ -168,6 +176,7 @@ export function ReaderPage({
   const selectionRef = useRef<ReaderSelectionEvent | null>(null);
   const bookFormatRef = useRef<'epub' | 'pdf'>('epub');
   const pageFlipRef = useRef<PageFlipHandle | null>(null);
+  const dragSnapshotRef = useRef<PageSnapshot | null>(null);
   const lastTurnAtRef = useRef(0);
   const lastPdfWheelAtRef = useRef(0);
   const touchDragRef = useRef<{
@@ -197,6 +206,12 @@ export function ReaderPage({
   } | null>(null);
 
   const [chromeVisible, setChromeVisible] = useState(true);
+  const [clockLabel, setClockLabel] = useState<string>(() => formatClockHHMM());
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+  );
+  const fullscreenSupported =
+    typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -268,20 +283,53 @@ export function ReaderPage({
     }
   }, [liveBook]);
 
-  // Sync browser status bar theme-color with active reader theme on mobile Safari / Chrome.
-  // Both media-scoped tags are updated so either color scheme picks up the active reader theme.
+  // Keep live local clock fresh for the whisper-quiet immersive running folio
   useEffect(() => {
-    const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
-    if (metas.length === 0) return;
-    const prev = metas.map((meta) => meta.content);
+    setClockLabel(formatClockHHMM());
+    const timer = window.setInterval(() => {
+      setClockLabel(formatClockHHMM());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Track Fullscreen API state (Android Chrome/Edge/Firefox & Desktop)
+  useEffect(() => {
+    if (!fullscreenSupported) return;
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, [fullscreenSupported]);
+
+  const toggleFullscreen = useCallback(() => {
+    if (!fullscreenSupported) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => {});
+    } else {
+      void document.documentElement.requestFullscreen?.().catch(() => {});
+    }
+  }, [fullscreenSupported]);
+
+  // Sync browser status bar theme-color AND root html/body background with active reader theme
+  // so iOS/Android safe-area bars and rubber-band edges never flash a mismatched cream strip.
+  useEffect(() => {
     const nextColor = THEME_STYLES[settings.theme].bg;
+    const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
+    const prevMetas = metas.map((meta) => meta.content);
     for (const meta of metas) {
       meta.content = nextColor;
     }
+    const prevHtmlBg = document.documentElement.style.backgroundColor;
+    const prevBodyBg = document.body.style.backgroundColor;
+    document.documentElement.style.backgroundColor = nextColor;
+    document.body.style.backgroundColor = nextColor;
     return () => {
       metas.forEach((meta, i) => {
-        meta.content = prev[i] || '#FAF8F4';
+        meta.content = prevMetas[i] || '#FAF8F4';
       });
+      document.documentElement.style.backgroundColor = prevHtmlBg;
+      document.body.style.backgroundColor = prevBodyBg;
     };
   }, [settings.theme]);
 
@@ -305,6 +353,10 @@ export function ReaderPage({
     setSelection(null);
     selectionRef.current = null;
     engineRef.current?.clearSelection?.();
+    if (!opts.instant) {
+      // Auto-hide top/bottom chrome when flipping pages via tap, touch, or edge rail
+      setChromeVisible(false);
+    }
     const cur = settingsRef.current;
     const anim = cur.pageAnimation ?? 'flip';
     const isPaginated = cur.flow === 'paginated' || bookFormatRef.current === 'pdf';
@@ -316,7 +368,9 @@ export function ReaderPage({
       // Instant turns (keyboard shortcuts) skip the paper-peel overlay entirely.
       pageFlipRef.current?.cancel();
     } else if (anim === 'flip' && isPaginated) {
-      pageFlipRef.current?.playTurn(dir);
+      // Capture outgoing page snapshot BEFORE advancing so the real text curls away cleanly
+      const snapshot = engineRef.current?.capturePageSnapshot?.() ?? null;
+      pageFlipRef.current?.playTurn(dir, snapshot);
     }
 
     if (dir === 1) {
@@ -643,23 +697,29 @@ export function ReaderPage({
           const anim = settingsRef.current.pageAnimation ?? 'flip';
           if (ev.phase === 'move') {
             if (anim === 'flip') {
-              pageFlipRef.current?.updateDrag(ev.dx, ev.viewportWidth);
+              if (!dragSnapshotRef.current) {
+                dragSnapshotRef.current = adapter.capturePageSnapshot?.() ?? null;
+              }
+              pageFlipRef.current?.updateDrag(ev.dx, ev.viewportWidth, dragSnapshotRef.current);
             }
           } else if (ev.phase === 'end') {
             const dir = ev.commitDir ?? 0;
-            if (anim === 'flip') {
-              pageFlipRef.current?.finishDrag(dir, ev.dx, ev.viewportWidth);
-            }
+            dragSnapshotRef.current = null;
             if (dir !== 0) {
               resumeProgressTracking();
               setSettingsOpen(false);
+              setChromeVisible(false);
               setSelection(null);
               selectionRef.current = null;
               adapter.clearSelection?.();
               if (dir === 1) void adapter.next();
               else void adapter.prev();
             }
+            if (anim === 'flip') {
+              pageFlipRef.current?.finishDrag(dir, ev.dx, ev.viewportWidth, ev.vx);
+            }
           } else if (ev.phase === 'cancel') {
+            dragSnapshotRef.current = null;
             pageFlipRef.current?.cancel();
           }
         });
@@ -1169,6 +1229,9 @@ export function ReaderPage({
         settings={settings}
         settingsOpen={settingsOpen}
         searchOpen={searchOpen}
+        fullscreenSupported={fullscreenSupported}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={toggleFullscreen}
         pdfPage={pdfPage}
         pdfPageCount={pdfPageCount}
         onJumpToPage={handleJumpToPage}
@@ -1209,6 +1272,11 @@ export function ReaderPage({
         onTouchStart={(e) => {
           if (bookFormat !== 'pdf' || e.touches.length !== 1 || selectionRef.current) return;
           const t = e.touches[0];
+          const vw = window.innerWidth || 390;
+          if (vw < 768 && (t.clientX < 16 || t.clientX > vw - 16)) {
+            touchDragRef.current = null;
+            return;
+          }
           const now = e.timeStamp || Date.now();
           touchDragRef.current = {
             startX: t.clientX,
@@ -1240,12 +1308,16 @@ export function ReaderPage({
             }
           }
           if (drag.dragging && (settingsRef.current.pageAnimation ?? 'flip') === 'flip') {
-            pageFlipRef.current?.updateDrag(dx, window.innerWidth);
+            if (!dragSnapshotRef.current) {
+              dragSnapshotRef.current = engineRef.current?.capturePageSnapshot?.() ?? null;
+            }
+            pageFlipRef.current?.updateDrag(dx, window.innerWidth, dragSnapshotRef.current);
           }
         }}
         onTouchEnd={(e) => {
           const drag = touchDragRef.current;
           touchDragRef.current = null;
+          dragSnapshotRef.current = null;
           if (!drag || bookFormat !== 'pdf' || selectionRef.current) return;
           const t = e.changedTouches[0];
           const dx = t.clientX - drag.startX;
@@ -1255,17 +1327,19 @@ export function ReaderPage({
           const commitDir: 1 | -1 | 0 =
             drag.dragging && (commitByDist || commitByVel) ? (dx < 0 ? 1 : -1) : 0;
 
-          if (drag.dragging && (settingsRef.current.pageAnimation ?? 'flip') === 'flip') {
-            pageFlipRef.current?.finishDrag(commitDir, dx, vw);
-          }
           if (commitDir !== 0) {
             resumeProgressTracking();
             setSettingsOpen(false);
+            setChromeVisible(false);
             if (commitDir === 1) void engineRef.current?.next();
             else void engineRef.current?.prev();
           }
+          if (drag.dragging && (settingsRef.current.pageAnimation ?? 'flip') === 'flip') {
+            pageFlipRef.current?.finishDrag(commitDir, dx, vw, drag.vx);
+          }
         }}
         onTouchCancel={() => {
+          dragSnapshotRef.current = null;
           if (touchDragRef.current?.dragging) {
             pageFlipRef.current?.cancel();
           }
@@ -1341,18 +1415,49 @@ export function ReaderPage({
         )}
       </div>
 
-      {/* Whisper-Quiet Running Folio (visible when chrome is hidden) */}
+      {/* Whisper-Quiet Immersive Running Folio (top chapter + bottom progress & clock when chrome is hidden) */}
       {!chromeVisible && !loading && !error && (
+        <>
+          <div
+            data-testid="reader-running-top"
+            className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 text-[10px] opacity-45 sm:px-6"
+            style={{
+              color: theme.muted,
+              paddingTop: 'max(0.45rem, env(safe-area-inset-top))',
+            }}
+          >
+            <span className="max-w-[75%] truncate">{chapterLabel || bookTitle}</span>
+            <span className="tabular-nums font-medium">{clockLabel}</span>
+          </div>
+          <div
+            data-testid="reader-running-bottom"
+            className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex items-center justify-between px-5 text-[10px] opacity-50 sm:px-6"
+            style={{
+              color: theme.muted,
+              paddingBottom: 'max(0.45rem, env(safe-area-inset-bottom))',
+            }}
+          >
+            <span className="max-w-[68%] truncate">{bookTitle}</span>
+            <span className="tabular-nums font-medium">
+              {bookFormat === 'pdf' && pdfPageCount > 0
+                ? `${pdfPage}/${pdfPageCount} · ${pctDisplay}%`
+                : `${pctDisplay}%`}
+            </span>
+          </div>
+        </>
+      )}
+
+      {/* Software Night Dimmer Veil (0-cost pointer-events-none dimming below hardware minimum) */}
+      {(settings.brightness ?? 1) < 0.99 && (
         <div
-          className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex items-center justify-between px-6 py-2.5 text-[11px] opacity-55"
+          data-testid="reader-dimmer-veil"
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-45"
           style={{
-            color: theme.muted,
-            paddingBottom: 'max(0.6rem, env(safe-area-inset-bottom))',
+            backgroundColor: `rgba(0, 0, 0, ${(1 - Math.max(0.4, Math.min(1, settings.brightness ?? 1))).toFixed(2)})`,
+            transition: 'background-color 140ms ease',
           }}
-        >
-          <span className="max-w-[65%] truncate">{chapterLabel || bookTitle}</span>
-          <span className="tabular-nums font-medium">{pctDisplay}%</span>
-        </div>
+        />
       )}
 
       {/* Return-to-Previous-Location Undo Pill */}
@@ -1525,7 +1630,7 @@ export function ReaderPage({
       {showFinishPrompt && (
         <div
           data-testid="reader-finish-banner"
-          className="toast-pill fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border py-2 pl-3.5 pr-2 text-xs shadow-xl backdrop-blur-md"
+          className="toast-pill fixed left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border py-2 pl-3.5 pr-2 text-xs shadow-xl backdrop-blur-md"
           style={{
             bottom: syncNotice ? '7.25rem' : '4rem',
             backgroundColor: theme.panelBg,

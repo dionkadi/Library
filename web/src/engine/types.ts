@@ -13,7 +13,30 @@ export interface ReaderSettings {
   pageAnimation?: 'flip' | 'slide' | 'fade' | 'none';
   keepAwake?: boolean;
   textAlign?: 'justify' | 'left';
+  /** Software dimming multiplier (0.4 = dimmest night veil, 1.0 = full brightness). */
+  brightness?: number;
 }
+
+export type PageSnapshot =
+  | {
+      kind: 'epub-dom';
+      rootStyleCssText: string;
+      bodyStyleCssText: string;
+      styles: string[];
+      bodyHtml: string;
+      frameRect: { left: number; top: number; width: number; height: number };
+      bg: string;
+      hasNextPageInChapter: boolean;
+      hasPrevPageInChapter: boolean;
+      viewportWidth: number;
+    }
+  | {
+      kind: 'pdf-canvas';
+      canvas: HTMLCanvasElement;
+      rect: { left: number; top: number; width: number; height: number };
+      filter: string;
+      bg: string;
+    };
 
 export interface TocEntry {
   label: string;
@@ -112,6 +135,7 @@ export interface ReaderEngine {
   onKeyDown?(cb: (ev: KeyboardEvent) => void): void;
   onSwipe?(cb: (ev: ReaderSwipeEvent) => void): void;
   onWheelTurn?(cb: (dir: 1 | -1) => void): void;
+  capturePageSnapshot?(): PageSnapshot | null;
   clearSelection?(): void;
   destroy(): void;
 }

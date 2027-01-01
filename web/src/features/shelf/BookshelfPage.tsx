@@ -33,6 +33,7 @@ import { loadCoverUrl, peekCoverUrl } from './coverCache';
 import { downloadBookBlobWithFallback } from '../reader/bookLoader';
 import { toast } from '../../components/Toast';
 import { BookDetailModal } from './BookDetailModal';
+import { PwaInstallBanner } from './PwaInstallBanner';
 
 const STATUS_LABELS: Record<string, string> = {
   all: '全部',
@@ -575,6 +576,9 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
           </button>
         </div>
       </header>
+
+      {/* Mobile PWA Install Banner (hidden in standalone mode or after dismissal) */}
+      <PwaInstallBanner />
 
       {/* Continue Reading hero */}
       {showContinueHero && continueBook && (

@@ -4,6 +4,7 @@ import { Overlayer } from 'foliate-js/overlayer.js';
 import type {
   Anchor,
   AnnotationScreenRect,
+  PageSnapshot,
   ReaderEngine,
   ReaderFootnoteEvent,
   ReaderImageClickEvent,
@@ -835,9 +836,26 @@ export class EpubReaderAdapter implements ReaderEngine {
 
       const frameRect = (doc.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
       const viewportX = e.clientX + (frameRect?.left ?? 0);
-      const ratio = window.innerWidth > 0 ? viewportX / window.innerWidth : 0.5;
-      const zone: 'left' | 'center' | 'right' =
-        ratio < 0.26 ? 'left' : ratio > 0.74 ? 'right' : 'center';
+      const viewportY = e.clientY + (frameRect?.top ?? 0);
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const xRatio = viewportX / vw;
+      const yRatio = viewportY / vh;
+      const isMobile = vw < 768;
+      let zone: 'left' | 'center' | 'right';
+      if (isMobile) {
+        // Ergonomic single-handed mobile zones: center box toggles chrome,
+        // left band turns back, right band + lower/upper thumb comfort bands turn forward.
+        if (xRatio < 0.3) {
+          zone = 'left';
+        } else if (xRatio > 0.7 || yRatio > 0.76 || yRatio < 0.24) {
+          zone = 'right';
+        } else {
+          zone = 'center';
+        }
+      } else {
+        zone = xRatio < 0.26 ? 'left' : xRatio > 0.74 ? 'right' : 'center';
+      }
 
       // Defer tap dispatch so foliate's document click listener (which may run
       // before or after ours depending on section load timing) can emit
@@ -952,6 +970,17 @@ export class EpubReaderAdapter implements ReaderEngine {
         return;
       }
       const t = e.touches[0];
+      const frameRect = (doc.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
+      const vw = window.innerWidth || 390;
+      const mappedX = t.clientX + (frameRect?.left ?? 0);
+      // Real browser touches in a scrolled foliate iframe report iframe-local clientX
+      // (`mappedX ∈ [0, vw]`); viewport-relative synthetic touches fall back to `t.clientX`.
+      const viewportStartX = mappedX >= 0 && mappedX <= vw ? mappedX : t.clientX;
+      // Leave 16px system edge-back gesture guard on phones so we don't fight OS navigation
+      if (vw < 768 && (viewportStartX < 16 || viewportStartX > vw - 16)) {
+        touchState = null;
+        return;
+      }
       const now = e.timeStamp || Date.now();
       touchState = {
         startX: t.screenX,
@@ -1209,15 +1238,72 @@ export class EpubReaderAdapter implements ReaderEngine {
     setAttrIfChanged('max-inline-size', widthPx);
     setAttrIfChanged('max-block-size', '920px');
     setAttrIfChanged('gap', isNarrowMobile ? '4%' : colSetting === 1 ? '6%' : '8%');
-    // Generous vertical margin (68px desktop / 56px mobile) prevents line clipping under floating bars
+    // Compact vertical margin on mobile (36px) reclaims ~40px of prose height once chrome hides
     setAttrIfChanged(
       'margin',
-      settings.flow === 'scrolled' ? '72px' : isNarrowMobile ? '56px' : '68px',
+      settings.flow === 'scrolled' ? '72px' : isNarrowMobile ? '36px' : '68px',
     );
 
     // Setting `--theme-bg-color` on `:root` tells foliate-paginator's `#replaceBackground`
     // to paint the full-bleed viewport gutter in `theme.bg`, eliminating white sidebars.
     renderer.setStyles?.(buildEpubStylesCss(settings));
+  }
+
+  capturePageSnapshot(): PageSnapshot | null {
+    const view = this.view;
+    if (!view || this.settings?.flow === 'scrolled') return null;
+    const contents = view.renderer?.getContents?.();
+    const active = contents?.[0];
+    const doc = active?.doc ?? this.currentDocs.get(this.currentSectionIndex);
+    if (!doc || !doc.documentElement || !doc.body) return null;
+
+    const frame = doc.defaultView?.frameElement as HTMLElement | null;
+    if (!frame) return null;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const styles: string[] = [];
+    for (const sheet of Array.from(doc.styleSheets)) {
+      try {
+        const rules = sheet.cssRules;
+        if (rules) {
+          let cssText = '';
+          for (let i = 0; i < rules.length; i++) {
+            cssText += `${rules[i].cssText}\n`;
+          }
+          if (cssText) styles.push(cssText);
+        }
+      } catch {
+        // Fallback to inline <style> tags if cssRules access is restricted
+      }
+    }
+    if (styles.length === 0) {
+      for (const styleEl of Array.from(doc.querySelectorAll('style'))) {
+        if (styleEl.textContent) styles.push(styleEl.textContent);
+      }
+    }
+
+    const vw = typeof window !== 'undefined' ? window.innerWidth || rect.width : rect.width;
+    const bg =
+      doc.defaultView?.getComputedStyle(doc.documentElement).backgroundColor || '#ffffff';
+
+    return {
+      kind: 'epub-dom',
+      rootStyleCssText: doc.documentElement.style.cssText,
+      bodyStyleCssText: doc.body.style.cssText,
+      styles,
+      bodyHtml: doc.body.innerHTML,
+      frameRect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      },
+      bg,
+      hasNextPageInChapter: rect.right > vw + 12,
+      hasPrevPageInChapter: rect.left < -12,
+      viewportWidth: vw,
+    };
   }
 
   private applyAnnotationsToIndex(index: number) {

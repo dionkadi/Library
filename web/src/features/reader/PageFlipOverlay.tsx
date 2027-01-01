@@ -1,70 +1,215 @@
 import { useImperativeHandle, useRef, type Ref } from 'react';
-import type { ReaderSettings } from '../../engine/types';
+import type { PageSnapshot, ReaderSettings } from '../../engine/types';
+import { mountPageSnapshot } from './pageSnapshotMount';
 
 export interface PageFlipHandle {
-  /** Play a graceful GPU paper-curl peel for a discrete page turn (tap / click / key). */
-  playTurn: (dir: 1 | -1) => void;
-  /** Drive the paper curl 1:1 with a finger drag (zero React renders per frame). */
-  updateDrag: (dx: number, viewportWidth: number) => void;
-  /** Smoothly hand off a finger drag either to commit the turn or snap back. */
-  finishDrag: (commitDir: 1 | -1 | 0, currentDx: number, viewportWidth: number) => void;
-  /** Cancel any in-flight peel immediately (e.g. rapid keyboard repeat). */
+  /**
+   * Play a physical Apple Books / WeRead-style page curl using the real
+   * outgoing page snapshot (opaque front + mirrored bleed-through paper back
+   * + dynamic cast shadow revealing the real incoming page underneath).
+   */
+  playTurn: (dir: 1 | -1, snapshot?: PageSnapshot | null) => void;
+  /**
+   * Drive the page curl 1:1 with a live finger drag (zero React renders per frame).
+   * Pass the outgoing snapshot on the first move so real page content curls under
+   * the user's thumb.
+   */
+  updateDrag: (dx: number, viewportWidth: number, snapshot?: PageSnapshot | null) => void;
+  /**
+   * Hand off a live drag with release velocity (`vx` px/ms) to either finish
+   * turning or spring smoothly back to rest without jumping.
+   */
+  finishDrag: (
+    commitDir: 1 | -1 | 0,
+    currentDx: number,
+    viewportWidth: number,
+    vx?: number,
+  ) => void;
+  /** Cancel any in-flight curl immediately (e.g. rapid keyboard repeat). */
   cancel: () => void;
 }
 
-// easeOutQuad (easings.co): starts immediately with zero ease-in lag, then sweeps at an
-// unhurried, readable paper-turning tempo instead of snapping past midpoint in 60ms.
-const EASE_PAPER = 'cubic-bezier(0.25, 0.46, 0.45, 0.94)';
-const EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)';
+/**
+ * Pure geometry solver for realistic cylindrical paper-peel optics.
+ *
+ * When a sheet of width `W` has its right edge pulled to `edgeX` (`-W <= edgeX <= W`),
+ * the fold crease lies at `foldX = (W + edgeX) / 2` and the folded-back reverse side
+ * spans `[edgeX, foldX]` (width `W - foldX`, capped visually to realistic arch width
+ * once the tip sweeps past the left viewport edge).
+ */
+export function computeCurlGeometry(
+  dir: 1 | -1,
+  progress: number,
+  viewportWidth: number,
+  spread = false,
+): {
+  /** Crease / fold line x-coordinate in viewport pixels. */
+  foldX: number;
+  /** Outer curled paper-back tip x-coordinate. */
+  backLeft: number;
+  /** Width of the visible curled paper-back strip. */
+  backWidth: number;
+  /** Width of the shadow cast onto the revealed incoming page. */
+  castShadowWidth: number;
+  /** Opacity of the cast shadow (breathes naturally with arch height). */
+  castShadowOpacity: number;
+  /** Width of the soft drop-shadow falling from the outer paper edge onto the flat front. */
+  edgeShadowWidth: number;
+  /** Opacity of the outer edge drop-shadow. */
+  edgeShadowOpacity: number;
+  /** Normalized arch elevation 0..1 (peaks mid-turn). */
+  arch: number;
+} {
+  const W = Math.max(1, viewportWidth);
+  const p = Math.max(0, Math.min(1, progress));
+  const arch = Math.sin(p * Math.PI);
+
+  // Compact, taut physical cylinder radius (Apple Books / WeRead proportions):
+  // leaves the uncurled flat outgoing page visibly anchored on the left AND the
+  // incoming page cleanly revealed on the right throughout the entire mid-turn.
+  const maxCylinder = spread ? Math.min(W * 0.145, 168) : Math.min(W * 0.25, 112);
+
+  if (dir === 1) {
+    // Next page (right -> left): edgeX sweeps W -> -W so foldX sweeps W -> 0.
+    const edgeX = W * (1 - 2 * p);
+    const foldX = (W + edgeX) * 0.5;
+    const rawBackW = Math.max(0, foldX - edgeX);
+    // Breathe smoothly near the end of the turn so the paper roll tucks naturally off-edge
+    const exitTaper = p > 0.82 ? Math.max(0.18, 1 - ((p - 0.82) / 0.18) * 0.72) : 1;
+    const backWidth = Math.min(rawBackW, maxCylinder * exitTaper);
+    const backLeft = foldX - backWidth;
+    const castShadowWidth = Math.max(22, Math.min(W * 0.22, 148)) * (0.25 + 0.75 * arch);
+    const castShadowOpacity = Math.min(1, 0.28 + 0.72 * arch) * (1 - Math.pow(p, 5));
+    const edgeShadowWidth = Math.max(14, Math.min(W * 0.11, 58)) * (0.3 + 0.7 * arch);
+    const edgeShadowOpacity = Math.min(1, arch * 1.25) * (1 - Math.pow(p, 4));
+    return {
+      foldX,
+      backLeft,
+      backWidth,
+      castShadowWidth,
+      castShadowOpacity,
+      edgeShadowWidth,
+      edgeShadowOpacity,
+      arch,
+    };
+  }
+
+  // Previous page (left -> right): foldX sweeps 0 -> W as the previous sheet lays flat
+  const foldX = W * p;
+  const backWidth = Math.min(foldX, maxCylinder * 0.92) * (0.32 + 0.68 * Math.sin(Math.min(1, p * 1.12) * Math.PI));
+  const backLeft = Math.max(0, foldX - backWidth);
+  const castShadowWidth = Math.max(20, Math.min(W * 0.2, 132)) * (0.25 + 0.75 * arch);
+  const castShadowOpacity = Math.min(1, 0.24 + 0.76 * arch) * (1 - Math.pow(p, 5));
+  const edgeShadowWidth = Math.max(12, Math.min(W * 0.09, 46)) * (0.28 + 0.72 * arch);
+  const edgeShadowOpacity = Math.min(1, arch * 1.15) * (1 - Math.pow(p, 4));
+  return {
+    foldX,
+    backLeft,
+    backWidth,
+    castShadowWidth,
+    castShadowOpacity,
+    edgeShadowWidth,
+    edgeShadowOpacity,
+    arch,
+  };
+}
+
+// Smooth cubic ease-out: immediate liftoff with unhurried physical settle
+function easeOutCubic(t: number): number {
+  const u = 1 - Math.max(0, Math.min(1, t));
+  return 1 - u * u * u;
+}
+
+// Gentle S-curve with fast start for tap-initiated curls (Apple Books feel)
+function easePaperPeel(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  // Blend easeOutQuad and easeOutCubic so the curl accelerates immediately and lands softly
+  const quad = 1 - (1 - x) * (1 - x);
+  const cubic = easeOutCubic(x);
+  return quad * 0.45 + cubic * 0.55;
+}
 
 const PAPER_OPTICS: Record<
   ReaderSettings['theme'],
   {
-    veil: string;
-    curlGradient: string;
+    paperBg: string;
+    backPaperBg: string;
+    backInkOpacity: number;
+    frontCreaseShade: string;
+    curlCylinderLight: string;
+    backEdgeRim: string;
     castShadow: string;
+    edgeDropShadow: string;
     spineCrease: string;
     reducedVeil: string;
   }
 > = {
   light: {
-    veil: 'linear-gradient(90deg, rgba(255,255,255,0.48) 0%, rgba(252,250,246,0.84) 64%, rgba(248,244,236,0.95) 94%, rgba(232,226,214,0.97) 100%)',
-    curlGradient:
-      'linear-gradient(90deg, rgba(28,25,23,0.11) 0%, #EAE5DC 13%, #F7F4ED 36%, #FFFFFF 52%, #F0ECE3 78%, rgba(28,25,23,0.16) 97%, rgba(28,25,23,0.24) 100%)',
+    paperBg: '#FFFFFF',
+    backPaperBg: '#F4F0E8',
+    backInkOpacity: 0.11,
+    frontCreaseShade:
+      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.03) 50%, rgba(28,25,23,0.12) 100%)',
+    curlCylinderLight:
+      'linear-gradient(90deg, rgba(255,255,255,0.55) 0%, rgba(220,213,200,0.34) 4%, rgba(242,237,228,0.18) 24%, rgba(255,255,255,0.68) 58%, rgba(255,255,255,0.36) 76%, rgba(28,25,23,0.14) 94%, rgba(28,25,23,0.24) 100%)',
+    backEdgeRim: 'inset 1px 0 0 rgba(255,255,255,0.45)',
     castShadow:
-      'linear-gradient(90deg, rgba(28,25,23,0.20) 0%, rgba(28,25,23,0.09) 28%, rgba(28,25,23,0.025) 62%, transparent 100%)',
+      'linear-gradient(90deg, rgba(28,25,23,0.32) 0%, rgba(28,25,23,0.16) 20%, rgba(28,25,23,0.06) 48%, rgba(28,25,23,0.015) 78%, transparent 100%)',
+    edgeDropShadow:
+      'linear-gradient(270deg, rgba(28,25,23,0.24) 0%, rgba(28,25,23,0.10) 32%, rgba(28,25,23,0.025) 68%, transparent 100%)',
     spineCrease:
-      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.06) 35%, rgba(28,25,23,0.13) 50%, rgba(28,25,23,0.05) 65%, transparent 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.07) 35%, rgba(28,25,23,0.17) 50%, rgba(28,25,23,0.06) 65%, transparent 100%)',
     reducedVeil: 'rgba(255,255,255,0.45)',
   },
   sepia: {
-    veil: 'linear-gradient(90deg, rgba(245,236,217,0.5) 0%, rgba(245,236,217,0.86) 64%, rgba(239,227,203,0.95) 94%, rgba(220,205,176,0.97) 100%)',
-    curlGradient:
-      'linear-gradient(90deg, rgba(59,47,47,0.13) 0%, #E1D1B3 13%, #F2E6CE 38%, #FCF6EA 54%, #E8D8BC 80%, rgba(59,47,47,0.18) 97%, rgba(59,47,47,0.26) 100%)',
+    paperBg: '#F5ECD9',
+    backPaperBg: '#EAE0C8',
+    backInkOpacity: 0.11,
+    frontCreaseShade:
+      'linear-gradient(90deg, transparent 0%, rgba(59,47,47,0.04) 50%, rgba(59,47,47,0.14) 100%)',
+    curlCylinderLight:
+      'linear-gradient(90deg, rgba(255,250,240,0.52) 0%, rgba(206,188,156,0.36) 4%, rgba(235,221,196,0.20) 24%, rgba(255,251,242,0.68) 58%, rgba(246,236,216,0.34) 76%, rgba(59,47,47,0.16) 94%, rgba(59,47,47,0.27) 100%)',
+    backEdgeRim: 'inset 1px 0 0 rgba(255,250,240,0.40)',
     castShadow:
-      'linear-gradient(90deg, rgba(59,47,47,0.22) 0%, rgba(59,47,47,0.10) 28%, rgba(59,47,47,0.025) 62%, transparent 100%)',
+      'linear-gradient(90deg, rgba(59,47,47,0.34) 0%, rgba(59,47,47,0.17) 22%, rgba(59,47,47,0.065) 50%, rgba(59,47,47,0.016) 80%, transparent 100%)',
+    edgeDropShadow:
+      'linear-gradient(270deg, rgba(59,47,47,0.26) 0%, rgba(59,47,47,0.11) 34%, rgba(59,47,47,0.025) 70%, transparent 100%)',
     spineCrease:
-      'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.07) 35%, rgba(82,60,36,0.15) 50%, rgba(82,60,36,0.06) 65%, transparent 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.09) 35%, rgba(82,60,36,0.19) 50%, rgba(82,60,36,0.07) 65%, transparent 100%)',
     reducedVeil: 'rgba(245,236,217,0.45)',
   },
   dark: {
-    veil: 'linear-gradient(90deg, rgba(27,31,39,0.46) 0%, rgba(27,31,39,0.84) 64%, rgba(22,26,33,0.95) 94%, rgba(14,17,22,0.98) 100%)',
-    curlGradient:
-      'linear-gradient(90deg, rgba(0,0,0,0.38) 0%, #171B23 15%, #272D39 42%, #353D4D 56%, #1D222C 82%, rgba(0,0,0,0.48) 100%)',
+    paperBg: '#1B1F27',
+    backPaperBg: '#222833',
+    backInkOpacity: 0.1,
+    frontCreaseShade:
+      'linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.12) 50%, rgba(0,0,0,0.34) 100%)',
+    curlCylinderLight:
+      'linear-gradient(90deg, rgba(255,255,255,0.04) 0%, rgba(0,0,0,0.30) 5%, rgba(255,255,255,0.02) 24%, rgba(255,255,255,0.14) 58%, rgba(255,255,255,0.05) 76%, rgba(0,0,0,0.34) 94%, rgba(0,0,0,0.52) 100%)',
+    backEdgeRim: 'inset 1px 0 0 rgba(255,255,255,0.06)',
     castShadow:
-      'linear-gradient(90deg, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.22) 32%, rgba(0,0,0,0.05) 68%, transparent 100%)',
+      'linear-gradient(90deg, rgba(0,0,0,0.68) 0%, rgba(0,0,0,0.38) 24%, rgba(0,0,0,0.14) 52%, rgba(0,0,0,0.035) 82%, transparent 100%)',
+    edgeDropShadow:
+      'linear-gradient(270deg, rgba(0,0,0,0.56) 0%, rgba(0,0,0,0.24) 36%, rgba(0,0,0,0.05) 72%, transparent 100%)',
     spineCrease:
-      'linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.22) 35%, rgba(0,0,0,0.42) 50%, rgba(0,0,0,0.22) 65%, transparent 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.26) 35%, rgba(0,0,0,0.48) 50%, rgba(0,0,0,0.24) 65%, transparent 100%)',
     reducedVeil: 'rgba(27,31,39,0.4)',
   },
   oled: {
-    veil: 'linear-gradient(90deg, rgba(0,0,0,0.46) 0%, rgba(6,6,8,0.84) 64%, rgba(10,10,13,0.95) 94%, rgba(0,0,0,0.98) 100%)',
-    curlGradient:
-      'linear-gradient(90deg, rgba(0,0,0,0.45) 0%, #0D0E12 18%, #1C1F26 44%, #282C36 56%, #111318 82%, rgba(0,0,0,0.55) 100%)',
+    paperBg: '#000000',
+    backPaperBg: '#0E1117',
+    backInkOpacity: 0.095,
+    frontCreaseShade:
+      'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.015) 55%, rgba(255,255,255,0.055) 100%)',
+    curlCylinderLight:
+      'linear-gradient(90deg, rgba(255,255,255,0.03) 0%, rgba(0,0,0,0.42) 5%, rgba(255,255,255,0.02) 26%, rgba(255,255,255,0.13) 58%, rgba(255,255,255,0.04) 78%, rgba(0,0,0,0.60) 100%)',
+    backEdgeRim: 'inset 1px 0 0 rgba(255,255,255,0.05)',
     castShadow:
-      'linear-gradient(90deg, rgba(0,0,0,0.6) 0%, rgba(0,0,0,0.26) 32%, rgba(0,0,0,0.06) 68%, transparent 100%)',
+      'linear-gradient(90deg, rgba(0,0,0,0.84) 0%, rgba(0,0,0,0.46) 28%, rgba(0,0,0,0.14) 60%, transparent 100%)',
+    edgeDropShadow:
+      'linear-gradient(270deg, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.28) 40%, transparent 100%)',
     spineCrease:
-      'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.03) 42%, rgba(255,255,255,0.08) 50%, rgba(255,255,255,0.03) 58%, transparent 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.03) 42%, rgba(255,255,255,0.09) 50%, rgba(255,255,255,0.03) 58%, transparent 100%)',
     reducedVeil: 'rgba(0,0,0,0.4)',
   },
 };
@@ -78,10 +223,12 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
- * Refined GPU-composited optical paper-peel overlay.
+ * Apple Books / WeRead-inspired physical 3D page-curl engine.
  *
- * Uses unhurried physical paper pacing (480ms single-page / 560ms spread, easeOutQuad)
- * driven imperatively via WAAPI and direct transform updates during touch drags.
+ * Mounts a synchronous visual clone of the real outgoing page (via Shadow DOM for
+ * EPUB and cloned Canvas for PDF) so the actual book text peels away under the user's
+ * finger, with horizontally mirrored page-back bleed-through, cylindrical specular
+ * shading, dynamic arch shadows, and live same-chapter next-page peeking during drag.
  */
 export function PageFlipOverlay({
   ref,
@@ -93,36 +240,70 @@ export function PageFlipOverlay({
   spread: boolean;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const sheetRef = useRef<HTMLDivElement | null>(null);
-  const curlRef = useRef<HTMLDivElement | null>(null);
+  const underPeekRef = useRef<HTMLDivElement | null>(null);
+  const underPeekContentRef = useRef<HTMLDivElement | null>(null);
+  const frontClipRef = useRef<HTMLDivElement | null>(null);
+  const frontContentRef = useRef<HTMLDivElement | null>(null);
+  const frontCreaseRef = useRef<HTMLDivElement | null>(null);
+  const edgeShadowRef = useRef<HTMLDivElement | null>(null);
+  const backClipRef = useRef<HTMLDivElement | null>(null);
+  const backContentRef = useRef<HTMLDivElement | null>(null);
+  const backSheenRef = useRef<HTMLDivElement | null>(null);
+  const castShadowRef = useRef<HTMLDivElement | null>(null);
   const spineRef = useRef<HTMLDivElement | null>(null);
   const reducedRef = useRef<HTMLDivElement | null>(null);
-  const animsRef = useRef<Animation[]>([]);
+
+  const rafRef = useRef<number | null>(null);
+  const reducedAnimRef = useRef<Animation | null>(null);
+  const dragSnapshotMountedRef = useRef(false);
+  const dragUnderDirRef = useRef<1 | -1 | 0>(0);
+  const currentSnapshotRef = useRef<PageSnapshot | null>(null);
 
   const optics = PAPER_OPTICS[theme];
 
-  function clearAnims() {
-    for (const a of animsRef.current) {
+  function stopMotion() {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (reducedAnimRef.current) {
       try {
-        a.cancel();
+        reducedAnimRef.current.cancel();
       } catch {
         // already finished
       }
+      reducedAnimRef.current = null;
     }
-    animsRef.current = [];
   }
 
   function hideStage() {
+    dragSnapshotMountedRef.current = false;
+    dragUnderDirRef.current = 0;
+    currentSnapshotRef.current = null;
     if (stageRef.current) {
       stageRef.current.style.visibility = 'hidden';
       stageRef.current.dataset.active = 'false';
+      stageRef.current.dataset.hasSnapshot = 'false';
     }
-    if (sheetRef.current) {
-      sheetRef.current.style.transform = '';
-      sheetRef.current.style.opacity = '0';
+    if (underPeekRef.current) {
+      underPeekRef.current.style.display = 'none';
     }
-    if (curlRef.current) {
-      curlRef.current.style.transform = '';
+    underPeekContentRef.current?.replaceChildren();
+    frontContentRef.current?.replaceChildren();
+    backContentRef.current?.replaceChildren();
+    if (frontClipRef.current) {
+      frontClipRef.current.style.clipPath = '';
+      frontClipRef.current.style.opacity = '0';
+    }
+    if (backClipRef.current) {
+      backClipRef.current.style.opacity = '0';
+      backClipRef.current.style.width = '0px';
+    }
+    if (castShadowRef.current) {
+      castShadowRef.current.style.opacity = '0';
+    }
+    if (edgeShadowRef.current) {
+      edgeShadowRef.current.style.opacity = '0';
     }
     if (spineRef.current) {
       spineRef.current.style.opacity = '0';
@@ -132,35 +313,185 @@ export function PageFlipOverlay({
     }
   }
 
+  function mountSnapshotLayers(snapshot: PageSnapshot | null) {
+    currentSnapshotRef.current = snapshot;
+    const frontHost = frontContentRef.current;
+    const backHost = backContentRef.current;
+    if (!frontHost || !backHost) return;
+    mountPageSnapshot(frontHost, snapshot, { contentOpacity: 1 });
+    mountPageSnapshot(backHost, snapshot, {
+      mirrored: true,
+      contentOpacity: optics.backInkOpacity,
+    });
+    if (stageRef.current) {
+      stageRef.current.dataset.hasSnapshot = snapshot ? 'true' : 'false';
+    }
+  }
+
+  function ensureUnderPeek(dir: 1 | -1, showUnder: boolean) {
+    const underWrap = underPeekRef.current;
+    const underHost = underPeekContentRef.current;
+    if (!underWrap || !underHost) return;
+    if (!showUnder) {
+      underWrap.style.display = 'none';
+      dragUnderDirRef.current = 0;
+      return;
+    }
+    underWrap.style.display = 'block';
+    if (dragUnderDirRef.current === dir) return;
+    dragUnderDirRef.current = dir;
+    const snap = currentSnapshotRef.current;
+    if (snap && snap.kind === 'epub-dom') {
+      if (dir === 1 && snap.hasNextPageInChapter) {
+        mountPageSnapshot(underHost, snap, { pageShiftX: -snap.viewportWidth });
+        return;
+      }
+      if (dir === -1 && snap.hasPrevPageInChapter) {
+        mountPageSnapshot(underHost, snap, { pageShiftX: snap.viewportWidth });
+        return;
+      }
+    }
+    // Cross-chapter or PDF: clean warm/dark paper surface until commit reveals real page
+    underHost.replaceChildren();
+  }
+
+  /** Imperatively apply one frame of curl geometry at `progress` (0..1). */
+  function renderCurlFrame(dir: 1 | -1, progress: number, viewportWidth: number) {
+    const W = Math.max(1, viewportWidth);
+    const geom = computeCurlGeometry(dir, progress, W, spread);
+
+    const frontClip = frontClipRef.current;
+    const frontCrease = frontCreaseRef.current;
+    const backClip = backClipRef.current;
+    const edgeShadow = edgeShadowRef.current;
+    const castShadow = castShadowRef.current;
+    const spine = spineRef.current;
+
+    if (frontClip) {
+      frontClip.style.opacity = '1';
+      if (dir === 1) {
+        // Outgoing page stays anchored on [0 .. foldX]; right of foldX reveals incoming page
+        const clipRight = Math.max(0, W - geom.foldX);
+        frontClip.style.clipPath = `inset(0px ${clipRight.toFixed(2)}px 0px 0px)`;
+      } else {
+        // Previous page unfolds from left [0 .. foldX]; outgoing page stays on [foldX .. W]
+        const clipLeft = Math.max(0, geom.foldX);
+        frontClip.style.clipPath = `inset(0px 0px 0px ${clipLeft.toFixed(2)}px)`;
+      }
+    }
+
+    if (frontCrease) {
+      const creaseW = Math.max(14, Math.min(36, W * 0.08));
+      frontCrease.style.width = `${creaseW.toFixed(1)}px`;
+      frontCrease.style.opacity = String((0.2 + 0.8 * geom.arch).toFixed(3));
+      if (dir === 1) {
+        frontCrease.style.transform = `translate3d(${(geom.foldX - creaseW).toFixed(2)}px, 0, 0)`;
+      } else {
+        frontCrease.style.transform = `translate3d(${geom.foldX.toFixed(2)}px, 0, 0) scaleX(-1)`;
+      }
+    }
+
+    if (backClip) {
+      if (geom.backWidth > 1) {
+        backClip.style.opacity = '1';
+        backClip.style.transform = `translate3d(${geom.backLeft.toFixed(2)}px, 0, 0)`;
+        backClip.style.width = `${geom.backWidth.toFixed(2)}px`;
+        if (backContentRef.current && dir === 1) {
+          // Lock mirrored page-back text strictly to the crease u = foldX even when backWidth caps
+          const creaseOffset = geom.backWidth - (W - geom.foldX);
+          backContentRef.current.style.transform = `translate3d(${creaseOffset.toFixed(2)}px, 0, 0)`;
+        } else if (backContentRef.current) {
+          backContentRef.current.style.transform = 'translate3d(0px, 0, 0)';
+        }
+      } else {
+        backClip.style.opacity = '0';
+        backClip.style.width = '0px';
+      }
+    }
+
+    if (edgeShadow) {
+      if (geom.backWidth > 2 && geom.edgeShadowOpacity > 0.01) {
+        edgeShadow.style.opacity = geom.edgeShadowOpacity.toFixed(3);
+        edgeShadow.style.width = `${geom.edgeShadowWidth.toFixed(1)}px`;
+        edgeShadow.style.transform = `translate3d(${(geom.backLeft - geom.edgeShadowWidth).toFixed(2)}px, 0, 0)`;
+      } else {
+        edgeShadow.style.opacity = '0';
+      }
+    }
+
+    if (castShadow) {
+      if (geom.castShadowOpacity > 0.01) {
+        castShadow.style.opacity = geom.castShadowOpacity.toFixed(3);
+        castShadow.style.width = `${geom.castShadowWidth.toFixed(1)}px`;
+        castShadow.style.transform = `translate3d(${geom.foldX.toFixed(2)}px, 0, 0)`;
+      } else {
+        castShadow.style.opacity = '0';
+      }
+    }
+
+    if (spread && spine) {
+      spine.style.opacity = (geom.arch * 0.92).toFixed(3);
+    }
+  }
+
+  function animateProgress(
+    dir: 1 | -1,
+    fromP: number,
+    toP: number,
+    durationMs: number,
+    viewportWidth: number,
+    easingFn: (t: number) => number,
+    onDone: () => void,
+  ) {
+    stopMotion();
+    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dur = Math.max(80, durationMs);
+
+    const step = (now: number) => {
+      const elapsed = Math.max(0, now - start);
+      const t = Math.min(1, elapsed / dur);
+      const eased = easingFn(t);
+      const p = fromP + (toP - fromP) * eased;
+      renderCurlFrame(dir, p, viewportWidth);
+      if (t < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        rafRef.current = null;
+        onDone();
+      }
+    };
+
+    renderCurlFrame(dir, fromP, viewportWidth);
+    rafRef.current = requestAnimationFrame(step);
+  }
+
   useImperativeHandle(
     ref,
     () => ({
       cancel() {
-        clearAnims();
+        stopMotion();
         hideStage();
       },
 
-      playTurn(dir: 1 | -1) {
-        clearAnims();
+      playTurn(dir: 1 | -1, snapshot: PageSnapshot | null = null) {
+        stopMotion();
         const stage = stageRef.current;
-        const sheet = sheetRef.current;
-        const curl = curlRef.current;
-        const spine = spineRef.current;
         const reduced = reducedRef.current;
-        if (!stage || !sheet || !curl) return;
+        if (!stage) return;
 
+        const vw = typeof window !== 'undefined' ? window.innerWidth || 390 : 390;
         stage.style.visibility = 'visible';
         stage.dataset.active = 'true';
         stage.dataset.dir = String(dir);
 
         if (prefersReducedMotion()) {
-          sheet.style.opacity = '0';
+          if (frontClipRef.current) frontClipRef.current.style.opacity = '0';
           if (reduced && typeof reduced.animate === 'function') {
             const anim = reduced.animate([{ opacity: 0.72 }, { opacity: 0 }], {
               duration: 180,
-              easing: EASE_OUT,
+              easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
             });
-            animsRef.current = [anim];
+            reducedAnimRef.current = anim;
             anim.onfinish = () => hideStage();
           } else {
             hideStage();
@@ -168,157 +499,75 @@ export function PageFlipOverlay({
           return;
         }
 
-        if (typeof sheet.animate !== 'function') {
-          hideStage();
-          return;
-        }
+        // Hide under-peek because the real incoming page is already rendering underneath
+        ensureUnderPeek(dir, false);
+        mountSnapshotLayers(snapshot);
 
-        const duration = spread ? 560 : 480;
-
-        if (dir === 1) {
-          // Next page: graceful paper-peel sweep right -> left with cylindrical fold
-          const sheetAnim = sheet.animate(
-            [
-              { transform: 'translate3d(0%, 0, 0)', opacity: 0.96 },
-              { transform: 'translate3d(-44%, 0, 0)', opacity: 1, offset: 0.45 },
-              { transform: 'translate3d(-96%, 0, 0)', opacity: 0.94, offset: 0.86 },
-              { transform: 'translate3d(-118%, 0, 0)', opacity: 0 },
-            ],
-            { duration, easing: EASE_PAPER },
-          );
-
-          const curlAnim = curl.animate(
-            [
-              { transform: 'scaleX(0.42)', opacity: 0.65 },
-              { transform: 'scaleX(1.12)', opacity: 1, offset: 0.34 },
-              { transform: 'scaleX(0.92)', opacity: 0.95, offset: 0.76 },
-              { transform: 'scaleX(0.35)', opacity: 0 },
-            ],
-            { duration, easing: EASE_PAPER },
-          );
-
-          animsRef.current = [sheetAnim, curlAnim];
-
-          if (spread && spine) {
-            const spineAnim = spine.animate(
-              [
-                { opacity: 0 },
-                { opacity: 0.95, offset: 0.48 },
-                { opacity: 0 },
-              ],
-              { duration, easing: EASE_OUT },
-            );
-            animsRef.current.push(spineAnim);
-          }
-
-          sheetAnim.onfinish = () => hideStage();
-        } else {
-          // Previous page: symmetric return glide left -> right
-          const sheetAnim = sheet.animate(
-            [
-              { transform: 'translate3d(-118%, 0, 0)', opacity: 0.88 },
-              { transform: 'translate3d(-32%, 0, 0)', opacity: 0.98, offset: 0.62 },
-              { transform: 'translate3d(4%, 0, 0)', opacity: 0 },
-            ],
-            { duration, easing: EASE_PAPER },
-          );
-
-          const curlAnim = curl.animate(
-            [
-              { transform: 'scaleX(0.48)', opacity: 0.7 },
-              { transform: 'scaleX(1.1)', opacity: 1, offset: 0.42 },
-              { transform: 'scaleX(0.35)', opacity: 0 },
-            ],
-            { duration, easing: EASE_PAPER },
-          );
-
-          animsRef.current = [sheetAnim, curlAnim];
-
-          if (spread && spine) {
-            const spineAnim = spine.animate(
-              [
-                { opacity: 0 },
-                { opacity: 0.95, offset: 0.52 },
-                { opacity: 0 },
-              ],
-              { duration, easing: EASE_OUT },
-            );
-            animsRef.current.push(spineAnim);
-          }
-
-          sheetAnim.onfinish = () => hideStage();
-        }
+        const duration = spread ? 490 : 430;
+        animateProgress(dir, 0.02, 1, duration, vw, easePaperPeel, () => hideStage());
       },
 
-      updateDrag(dx: number, viewportWidth: number) {
+      updateDrag(dx: number, viewportWidth: number, snapshot?: PageSnapshot | null) {
         if (prefersReducedMotion()) return;
         const stage = stageRef.current;
-        const sheet = sheetRef.current;
-        const curl = curlRef.current;
-        if (!stage || !sheet || !curl || viewportWidth <= 0) return;
+        if (!stage || viewportWidth <= 0) return;
 
-        clearAnims();
+        stopMotion();
         stage.style.visibility = 'visible';
         stage.dataset.active = 'true';
 
-        const tx = dx < 0 ? dx : Math.min(0, -viewportWidth + dx);
-        const progress = Math.min(1, Math.abs(dx) / viewportWidth);
-        const curlScale = 0.48 + Math.sin(progress * Math.PI) * 0.68;
+        if (!dragSnapshotMountedRef.current) {
+          dragSnapshotMountedRef.current = true;
+          mountSnapshotLayers(snapshot ?? null);
+        }
 
-        sheet.style.opacity = '0.96';
-        sheet.style.transform = `translate3d(${tx}px, 0, 0)`;
-        curl.style.opacity = String(Math.min(1, 0.6 + progress * 0.9));
-        curl.style.transform = `scaleX(${curlScale.toFixed(3)})`;
+        const dir: 1 | -1 = dx <= 0 ? 1 : -1;
+        stage.dataset.dir = String(dir);
+        // Show real same-chapter adjacent page underneath while dragging before commit
+        ensureUnderPeek(dir, true);
+
+        // Map finger travel smoothly onto curl progress: dragging across 85% of viewport
+        // completes a full fold, with subtle natural resistance near the edges
+        const rawProgress = Math.abs(dx) / (viewportWidth * 0.85);
+        const progress = Math.max(0.01, Math.min(0.96, rawProgress));
+        renderCurlFrame(dir, progress, viewportWidth);
       },
 
-      finishDrag(commitDir: 1 | -1 | 0, currentDx: number, viewportWidth: number) {
-        const stage = stageRef.current;
-        const sheet = sheetRef.current;
-        const curl = curlRef.current;
-        if (!stage || !sheet || !curl || viewportWidth <= 0 || prefersReducedMotion()) {
-          hideStage();
-          return;
-        }
-        clearAnims();
-        if (typeof sheet.animate !== 'function') {
+      finishDrag(
+        commitDir: 1 | -1 | 0,
+        currentDx: number,
+        viewportWidth: number,
+        vx = 0,
+      ) {
+        if (viewportWidth <= 0 || prefersReducedMotion()) {
           hideStage();
           return;
         }
 
-        const startTx = currentDx < 0 ? currentDx : Math.min(0, -viewportWidth + currentDx);
-        let endTx = 0;
-        let endOpacity = 0;
+        const dragDir: 1 | -1 = currentDx <= 0 ? 1 : -1;
+        const startP = Math.max(0.01, Math.min(0.96, Math.abs(currentDx) / (viewportWidth * 0.85)));
 
-        if (commitDir === 1) {
-          endTx = -viewportWidth * 1.18;
-          endOpacity = 0;
-        } else if (commitDir === -1) {
-          endTx = viewportWidth * 0.04;
-          endOpacity = 0;
+        if (commitDir !== 0) {
+          // On commit, hide under-peek so the real committed page underneath shows cleanly
+          // (keeps same-chapter EPUB peek seamlessly aligned if snapshot already matched)
+          ensureUnderPeek(commitDir, false);
+          const remaining = Math.max(0.05, 1 - startP);
+          // Inherit finger velocity: faster flicks finish crisper (180..320ms)
+          const speedBoost = Math.min(140, Math.abs(vx) * 140);
+          const duration = Math.max(170, Math.round(remaining * 360 - speedBoost));
+          animateProgress(commitDir, startP, 1, duration, viewportWidth, easeOutCubic, () =>
+            hideStage(),
+          );
         } else {
-          endTx = currentDx < 0 ? viewportWidth * 0.04 : -viewportWidth * 1.16;
-          endOpacity = 0;
+          // Cancelled drag: spring smoothly back to flat outgoing page (progress -> 0)
+          const duration = Math.max(150, Math.round(startP * 280));
+          animateProgress(dragDir, startP, 0, duration, viewportWidth, easeOutCubic, () =>
+            hideStage(),
+          );
         }
-
-        const anim = sheet.animate(
-          [
-            { transform: `translate3d(${startTx}px, 0, 0)`, opacity: 0.96 },
-            { transform: `translate3d(${endTx}px, 0, 0)`, opacity: endOpacity },
-          ],
-          { duration: 340, easing: EASE_PAPER },
-        );
-        const curlAnim = curl.animate(
-          [
-            { transform: curl.style.transform || 'scaleX(0.92)', opacity: 0.95 },
-            { transform: 'scaleX(0.32)', opacity: 0 },
-          ],
-          { duration: 340, easing: EASE_PAPER },
-        );
-        animsRef.current = [anim, curlAnim];
-        anim.onfinish = () => hideStage();
       },
     }),
-    [spread],
+    [spread, optics.backInkOpacity],
   );
 
   return (
@@ -326,8 +575,9 @@ export function PageFlipOverlay({
       ref={stageRef}
       data-testid="page-flip-overlay"
       data-active="false"
+      data-has-snapshot="false"
       aria-hidden="true"
-      className="page-peel-stage pointer-events-none fixed inset-0 z-25 overflow-hidden"
+      className="page-peel-stage pointer-events-none fixed inset-0 z-35 overflow-hidden"
       style={{ visibility: 'hidden' }}
     >
       {/* Reduced-motion gentle opacity cross-settle layer */}
@@ -337,44 +587,73 @@ export function PageFlipOverlay({
         style={{ backgroundColor: optics.reducedVeil, opacity: 0 }}
       />
 
+      {/* Live Drag Under-Peek Layer (reveals adjacent chapter page while finger drags) */}
+      <div
+        ref={underPeekRef}
+        className="absolute inset-0 overflow-hidden"
+        style={{ display: 'none', backgroundColor: optics.paperBg }}
+      >
+        <div ref={underPeekContentRef} className="absolute inset-0" />
+      </div>
+
       {/* Open-book center spine shadow response (2-page spread only) */}
       {spread && (
         <div
           ref={spineRef}
-          className="page-peel-layer absolute inset-y-0 left-1/2 w-16 -translate-x-1/2"
+          className="page-peel-layer absolute inset-y-0 left-1/2 z-10 w-16 -translate-x-1/2"
           style={{ background: optics.spineCrease, opacity: 0 }}
         />
       )}
 
-      {/* Translucent Peeling Paper Sheet + Cylindrical Curled Edge + Cast Shadow */}
+      {/* Layer 1: Real Opaque Outgoing Page Front (clipped dynamically along foldX) */}
       <div
-        ref={sheetRef}
-        className="page-peel-layer absolute inset-y-0 left-0 w-full"
-        style={{ opacity: 0 }}
+        ref={frontClipRef}
+        className="page-peel-layer absolute inset-0 overflow-hidden"
+        style={{ backgroundColor: optics.paperBg, opacity: 0 }}
       >
-        <div className="absolute inset-0" style={{ background: optics.veil }} />
-
+        <div ref={frontContentRef} className="absolute inset-0" />
+        {/* Concave paper lift shading approaching the fold crease */}
         <div
-          ref={curlRef}
-          className="page-peel-layer absolute inset-y-0 left-full -ml-6 flex origin-left sm:-ml-10"
-        >
-          <div
-            className="h-full"
-            style={{
-              width: 'clamp(42px, 8vw, 78px)',
-              background: optics.curlGradient,
-              boxShadow: '-12px 0 28px -10px rgba(0,0,0,0.18)',
-            }}
-          />
-          <div
-            className="h-full"
-            style={{
-              width: 'clamp(56px, 12vw, 130px)',
-              background: optics.castShadow,
-            }}
-          />
-        </div>
+          ref={frontCreaseRef}
+          className="page-peel-layer absolute inset-y-0 left-0"
+          style={{ background: optics.frontCreaseShade, opacity: 0 }}
+        />
       </div>
+
+      {/* Layer 2: Soft Drop Shadow from Outer Paper Edge onto Flat Front */}
+      <div
+        ref={edgeShadowRef}
+        className="page-peel-layer absolute inset-y-0 left-0"
+        style={{ background: optics.edgeDropShadow, opacity: 0 }}
+      />
+
+      {/* Layer 3: Real Curled Paper-Back Strip (horizontally mirrored bleed-through + cylindrical specular sheen) */}
+      <div
+        ref={backClipRef}
+        className="page-peel-layer absolute inset-y-0 left-0 overflow-hidden"
+        style={{
+          backgroundColor: optics.backPaperBg,
+          opacity: 0,
+          width: 0,
+          boxShadow: optics.backEdgeRim,
+        }}
+      >
+        {/* Mirrored real outgoing page content */}
+        <div ref={backContentRef} className="absolute inset-0" />
+        {/* Cylindrical paper specular lighting gradient */}
+        <div
+          ref={backSheenRef}
+          className="absolute inset-0"
+          style={{ background: optics.curlCylinderLight }}
+        />
+      </div>
+
+      {/* Layer 4: Dynamic Arch Shadow Cast onto the Revealed Incoming Page */}
+      <div
+        ref={castShadowRef}
+        className="page-peel-layer absolute inset-y-0 left-0"
+        style={{ background: optics.castShadow, opacity: 0 }}
+      />
     </div>
   );
 }

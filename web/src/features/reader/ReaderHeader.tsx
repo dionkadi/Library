@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, List, NotebookPen, Search, Type } from 'lucide-react';
+import { ArrowLeft, List, Maximize2, Minimize2, NotebookPen, Search, Type } from 'lucide-react';
 import type { ReaderSettings } from '../../engine/types';
 import type { ReaderThemeStyle } from './readerThemes';
 import { ReaderSettingsPanel } from './ReaderSettingsPanel';
@@ -15,6 +15,9 @@ export interface ReaderHeaderProps {
   settings: ReaderSettings;
   settingsOpen: boolean;
   searchOpen?: boolean;
+  fullscreenSupported?: boolean;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   pdfPage?: number;
   pdfPageCount?: number;
   onJumpToPage?: (page: number) => void;
@@ -36,6 +39,9 @@ export const ReaderHeader = memo(function ReaderHeader({
   settings,
   settingsOpen,
   searchOpen,
+  fullscreenSupported,
+  isFullscreen,
+  onToggleFullscreen,
   pdfPage,
   pdfPageCount,
   onJumpToPage,
@@ -204,6 +210,19 @@ export const ReaderHeader = memo(function ReaderHeader({
 
       {/* Right Controls */}
       <div className="relative flex shrink-0 items-center gap-0.5 sm:gap-1">
+        {fullscreenSupported && onToggleFullscreen && (
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            aria-label={isFullscreen ? '退出全屏' : '进入全屏'}
+            aria-pressed={Boolean(isFullscreen)}
+            title={isFullscreen ? '退出全屏' : '沉浸全屏'}
+            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2"
+          >
+            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleSearch}

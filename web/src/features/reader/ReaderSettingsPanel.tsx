@@ -4,7 +4,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Minus, Plus, X } from 'lucide-react';
+import { Minus, Moon, Plus, Sun, X } from 'lucide-react';
 import type { ReaderSettings } from '../../engine/types';
 import { THEME_STYLES } from './readerThemes';
 
@@ -331,6 +331,32 @@ const ReaderSettingsBody = memo(function ReaderSettingsBody({
               </button>
             );
           })}
+        </div>
+      </div>
+
+      {/* Night Dimmer / Soft-Light Brightness Slider */}
+      <div className="mt-3 flex items-center justify-between gap-3">
+        <span className="shrink-0 text-xs" style={{ color: theme.muted }}>
+          夜间柔光
+        </span>
+        <div className="flex flex-1 items-center gap-2">
+          <Moon className="h-3.5 w-3.5 shrink-0 opacity-60" style={{ color: theme.muted }} />
+          <input
+            type="range"
+            aria-label="屏幕暗度调节"
+            min={40}
+            max={100}
+            step={5}
+            value={Math.round((settings.brightness ?? 1) * 100)}
+            onChange={(e) =>
+              onUpdate({ brightness: Math.max(0.4, Math.min(1, Number(e.target.value) / 100)) })
+            }
+            className="reader-scrubber h-4 flex-1"
+          />
+          <Sun className="h-3.5 w-3.5 shrink-0 opacity-75" style={{ color: theme.muted }} />
+          <span className="tabular-nums w-8 text-right text-[11px] font-medium" style={{ color: theme.muted }}>
+            {Math.round((settings.brightness ?? 1) * 100)}%
+          </span>
         </div>
       </div>
 
