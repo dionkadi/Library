@@ -1,5 +1,11 @@
 import { v7 as uuidv7 } from 'uuid';
-import { localDb, type LocalAnnotation, type LocalUserBook } from './db';
+import {
+  localDb,
+  type LocalAnnotation,
+  type LocalShelf,
+  type LocalShelfBook,
+  type LocalUserBook,
+} from './db';
 
 export interface SyncTransport {
   push(payload: Record<string, unknown>): Promise<{ sync_version: number }>;
@@ -8,6 +14,7 @@ export interface SyncTransport {
     user_books: LocalUserBook[];
     annotations: LocalAnnotation[];
     shelves: Array<{ id: string; name: string; sort_order: number; updated_at: number; deleted_at: number | null }>;
+    shelf_books?: LocalShelfBook[];
     reading_sessions: Array<{
       id: string;
       book_id: string;
@@ -89,6 +96,65 @@ export class SyncEngine {
     });
   }
 
+  async enqueueShelf(input: {
+    id: string;
+    name: string;
+    sort_order: number;
+    updated_at?: number;
+    deleted_at?: number | null;
+  }): Promise<LocalShelf> {
+    const updated_at = input.updated_at ?? Date.now();
+    const record: LocalShelf = {
+      id: input.id,
+      name: input.name,
+      sort_order: input.sort_order,
+      updated_at,
+      deleted_at: input.deleted_at ?? null,
+    };
+    await localDb.shelves.put(record);
+    await localDb.outbox.put({
+      id: `shelf:${record.id}`,
+      kind: 'shelf',
+      payload: {
+        id: record.id,
+        name: record.name,
+        sort_order: record.sort_order,
+        updated_at: record.updated_at,
+        deleted_at: record.deleted_at,
+      },
+      createdAt: Date.now(),
+    });
+    return record;
+  }
+
+  async enqueueShelfBook(input: {
+    shelf_id: string;
+    user_book_id: string;
+    added_at?: number;
+    deleted_at?: number | null;
+  }): Promise<LocalShelfBook> {
+    const added_at = input.added_at ?? Date.now();
+    const record: LocalShelfBook = {
+      shelf_id: input.shelf_id,
+      user_book_id: input.user_book_id,
+      added_at,
+      deleted_at: input.deleted_at ?? null,
+    };
+    await localDb.shelfBooks.put(record);
+    await localDb.outbox.put({
+      id: `shelf_book:${record.shelf_id}:${record.user_book_id}`,
+      kind: 'shelf_book',
+      payload: {
+        shelf_id: record.shelf_id,
+        user_book_id: record.user_book_id,
+        added_at: record.added_at,
+        deleted_at: record.deleted_at,
+      },
+      createdAt: Date.now(),
+    });
+    return record;
+  }
+
   async enqueueReadingSession(session: {
     id: string;
     book_id: string;
@@ -126,11 +192,27 @@ export class SyncEngine {
         progress: pending.filter((p) => p.kind === 'progress').map((p) => p.payload),
         annotations: pending.filter((p) => p.kind === 'annotation').map((p) => p.payload),
         shelves: pending.filter((p) => p.kind === 'shelf').map((p) => p.payload),
+        shelf_books: pending.filter((p) => p.kind === 'shelf_book').map((p) => p.payload),
         reading_sessions: pending.filter((p) => p.kind === 'reading_session').map((p) => p.payload),
       };
       await this.transport.push(payload);
       if (epoch !== this.epoch) return { updatedBooks: [] };
-      await localDb.outbox.bulkDelete(pending.map((p) => p.id));
+      // Only remove entries that are byte-for-byte identical to the snapshot we
+      // pushed. A shelf/shelf_book mutation enqueued while the push was in flight
+      // overwrites the same stable outbox id; it must survive for the next push.
+      await localDb.transaction('rw', localDb.outbox, async () => {
+        for (const snapshot of pending) {
+          const current = await localDb.outbox.get(snapshot.id);
+          if (!current) continue;
+          const unchanged =
+            current.kind === snapshot.kind &&
+            current.createdAt === snapshot.createdAt &&
+            JSON.stringify(current.payload) === JSON.stringify(snapshot.payload);
+          if (unchanged) {
+            await localDb.outbox.delete(snapshot.id);
+          }
+        }
+      });
     }
 
     const cursorRow = await localDb.syncMeta.get('cursor');
@@ -140,11 +222,19 @@ export class SyncEngine {
 
     await localDb.transaction(
       'rw',
-      [localDb.userBooks, localDb.annotations, localDb.shelves, localDb.readingSessions, localDb.syncMeta],
+      [
+        localDb.userBooks,
+        localDb.annotations,
+        localDb.shelves,
+        localDb.shelfBooks,
+        localDb.readingSessions,
+        localDb.syncMeta,
+      ],
       async () => {
         if (delta.user_books.length) await localDb.userBooks.bulkPut(delta.user_books);
         if (delta.annotations.length) await localDb.annotations.bulkPut(delta.annotations);
         if (delta.shelves.length) await localDb.shelves.bulkPut(delta.shelves);
+        if (delta.shelf_books?.length) await localDb.shelfBooks.bulkPut(delta.shelf_books);
         if (delta.reading_sessions.length) await localDb.readingSessions.bulkPut(delta.reading_sessions);
         await localDb.syncMeta.put({ key: 'cursor', value: String(delta.sync_version) });
       },

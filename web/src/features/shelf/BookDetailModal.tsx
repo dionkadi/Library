@@ -1,7 +1,14 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { BookOpen, Check, Download, Loader2, X } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { BookOpen, Check, Download, Loader2, Plus, X } from 'lucide-react';
 import { apiClient } from '../../api/client';
-import { localDb, type LocalUserBook } from '../../sync/db';
+import {
+  localDb,
+  type LocalShelf,
+  type LocalShelfBook,
+  type LocalUserBook,
+} from '../../sync/db';
+import { syncEngine } from '../../sync/instance';
 import { downloadBookBlobWithFallback } from '../reader/bookLoader';
 import { toast } from '../../components/Toast';
 
@@ -102,8 +109,36 @@ export function BookDetailModal({ book, onClose, onSync, isAdmin }: BookDetailMo
   const [authorsInput, setAuthorsInput] = useState(authors.join(', '));
   const [cachedSize, setCachedSize] = useState<number | null>(null);
   const [busy, setBusy] = useState<'status' | 'title' | 'shared' | 'download' | null>(null);
+  const [shelfBusy, setShelfBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedNote, setSavedNote] = useState<string | null>(null);
+
+  const liveShelves = useLiveQuery(
+    () => localDb.shelves.toArray(),
+    [],
+    undefined as LocalShelf[] | undefined,
+  );
+  const liveShelfBooks = useLiveQuery(
+    () => localDb.shelfBooks.toArray(),
+    [],
+    undefined as LocalShelfBook[] | undefined,
+  );
+  const shelves = useMemo(
+    () =>
+      (liveShelves ?? [])
+        .filter((s) => !s.deleted_at)
+        .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name, 'zh')),
+    [liveShelves],
+  );
+  const memberShelfIds = useMemo(
+    () =>
+      new Set(
+        (liveShelfBooks ?? [])
+          .filter((link) => !link.deleted_at && link.user_book_id === book.id)
+          .map((link) => link.shelf_id),
+      ),
+    [liveShelfBooks, book.id],
+  );
 
   useEffect(() => {
     setStatus(book.shelf_status);
@@ -263,6 +298,36 @@ export function BookDetailModal({ book, onClose, onSync, isAdmin }: BookDetailMo
     }
   }
 
+  async function handleToggleShelf(shelf: LocalShelf) {
+    if (shelfBusy) return;
+    setError(null);
+    setSavedNote(null);
+    setShelfBusy(shelf.id);
+    try {
+      const existing = await localDb.shelfBooks.get([shelf.id, book.id]);
+      const now = Date.now();
+      const removing = existing !== undefined && !existing.deleted_at;
+      await syncEngine.enqueueShelfBook({
+        shelf_id: shelf.id,
+        user_book_id: book.id,
+        added_at: existing?.added_at ?? now,
+        deleted_at: removing ? now : null,
+      });
+      const message = removing
+        ? `已从分组「${shelf.name}」移除`
+        : `已加入分组「${shelf.name}」`;
+      setSavedNote(message);
+      toast(message, 'success');
+      onSync?.();
+    } catch (err) {
+      const message = errorMessage(err);
+      setError(message);
+      toast(message, 'error');
+    } finally {
+      setShelfBusy(null);
+    }
+  }
+
   async function handleDownload() {
     if (busy) return;
     setError(null);
@@ -397,6 +462,43 @@ export function BookDetailModal({ book, onClose, onSync, isAdmin }: BookDetailMo
                 );
               })}
             </div>
+          </section>
+
+          <section aria-labelledby={`${titleId}-shelves`}>
+            <h3 id={`${titleId}-shelves`} className="text-xs font-semibold text-stone-700">
+              自定义分组
+            </h3>
+            {liveShelves === undefined || liveShelfBooks === undefined ? (
+              <p className="mt-2 text-[11px] text-stone-400">正在加载分组…</p>
+            ) : shelves.length === 0 ? (
+              <p className="mt-2 text-[11px] text-stone-400" data-testid="detail-no-shelves">
+                还没有自定义分组，可在书架页创建分组后再将本书加入。
+              </p>
+            ) : (
+              <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="加入自定义分组">
+                {shelves.map((shelf) => {
+                  const active = memberShelfIds.has(shelf.id);
+                  return (
+                    <button
+                      key={shelf.id}
+                      type="button"
+                      aria-pressed={active}
+                      data-testid={`book-shelf-toggle-${shelf.id}`}
+                      disabled={shelfBusy !== null}
+                      onClick={() => void handleToggleShelf(shelf)}
+                      className={`pressable inline-flex max-w-full min-h-[36px] items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
+                        active
+                          ? 'bg-[#A64B2A] text-white shadow-2xs'
+                          : 'bg-white text-stone-600 ring-1 ring-stone-900/[0.08] hover:text-[#1C1917]'
+                      }`}
+                    >
+                      {active ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0" />}
+                      <span className="truncate">{shelf.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           <form onSubmit={handleSaveCustomTitle} className="space-y-2">

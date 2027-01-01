@@ -44,6 +44,14 @@ export interface LocalShelf {
   deleted_at: number | null;
 }
 
+export interface LocalShelfBook {
+  shelf_id: string;
+  user_book_id: string;
+  added_at: number;
+  sync_version?: number;
+  deleted_at: number | null;
+}
+
 export interface LocalReadingSession {
   id: string;
   book_id: string;
@@ -57,7 +65,7 @@ export interface LocalReadingSession {
 
 export interface OutboxEntry {
   id: string;
-  kind: 'progress' | 'annotation' | 'shelf' | 'reading_session';
+  kind: 'progress' | 'annotation' | 'shelf' | 'shelf_book' | 'reading_session';
   payload: Record<string, unknown>;
   createdAt: number;
 }
@@ -74,6 +82,7 @@ class LibraryDatabase extends Dexie {
   userBooks!: Table<LocalUserBook, string>;
   annotations!: Table<LocalAnnotation, string>;
   shelves!: Table<LocalShelf, string>;
+  shelfBooks!: Table<LocalShelfBook, [string, string]>;
   readingSessions!: Table<LocalReadingSession, string>;
   outbox!: Table<OutboxEntry, string>;
   syncMeta!: Table<{ key: string; value: string }, string>;
@@ -85,6 +94,16 @@ class LibraryDatabase extends Dexie {
       userBooks: 'book_id, shelf_status, last_read_at, deleted_at',
       annotations: 'id, book_id, updated_at, deleted_at',
       shelves: 'id, sort_order, deleted_at',
+      readingSessions: 'id, book_id, started_at',
+      outbox: 'id, kind, createdAt',
+      syncMeta: 'key',
+      cachedFiles: 'bookId, lastAccessedAt, pinned',
+    });
+    this.version(2).stores({
+      userBooks: 'book_id, shelf_status, last_read_at, deleted_at',
+      annotations: 'id, book_id, updated_at, deleted_at',
+      shelves: 'id, sort_order, deleted_at',
+      shelfBooks: '[shelf_id+user_book_id], shelf_id, user_book_id, deleted_at',
       readingSessions: 'id, book_id, started_at',
       outbox: 'id, kind, createdAt',
       syncMeta: 'key',
@@ -107,6 +126,7 @@ export async function clearUserData(): Promise<void> {
       localDb.userBooks,
       localDb.annotations,
       localDb.shelves,
+      localDb.shelfBooks,
       localDb.readingSessions,
       localDb.outbox,
       localDb.syncMeta,
@@ -116,6 +136,7 @@ export async function clearUserData(): Promise<void> {
       await localDb.userBooks.clear();
       await localDb.annotations.clear();
       await localDb.shelves.clear();
+      await localDb.shelfBooks.clear();
       await localDb.readingSessions.clear();
       await localDb.outbox.clear();
       await localDb.syncMeta.delete('cursor');
