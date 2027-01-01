@@ -4,37 +4,37 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-axum = { version = "0.8", features = ["multipart", "macros"] }
-axum-extra = { version = "0.10", features = ["cookie"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "signal", "io-util"] }
+axum = { version = "0.8.9", features = ["multipart", "macros"] }
+axum-extra = { version = "0.12.7", features = ["cookie"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "signal", "io-util"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors", "compression-br", "compression-gzip", "limit", "set-header"] }
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "migrate"] }
+tower-http = { version = "0.7.1", features = ["trace", "cors", "compression-br", "compression-gzip", "limit", "set-header"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v7", "serde"] }
-argon2 = "0.5"
-jsonwebtoken = "9"
-rand = "0.9"
-sha2 = "0.10"
-hmac = "0.12"
+argon2 = "0.6.0"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+rand = "0.10.5"
+sha2 = "0.11.3"
+hmac = "0.13.0"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23.1"
 async-trait = "0.1"
-rusty-s3 = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rusty-s3 = "0.13.0"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "stream"] }
 bytes = "1"
 futures-util = "0.3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-quick-xml = "0.37"
-lopdf = "0.35"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+quick-xml = "0.43.0"
+lopdf = "0.48.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rust-embed = "8"
 mime_guess = "2"
-http-range-header = "0.4"
+http-range-header = "1.1.0"
 url = "2"
 time = "0.3"
 

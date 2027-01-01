@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { Anchor, ReaderEngine, ReaderSettings, ReaderSelectionEvent } from './types';
 
 export class PdfReaderAdapter implements ReaderEngine {
+  private loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
   private pdf: pdfjsLib.PDFDocumentProxy | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private currentPage = 1;
@@ -23,7 +24,8 @@ export class PdfReaderAdapter implements ReaderEngine {
       typeof source === 'string'
         ? { url: source, rangeChunkSize: 131072, disableAutoFetch: true, disableStream: false }
         : { data: new Uint8Array(await source.arrayBuffer()) };
-    this.pdf = await pdfjsLib.getDocument(params).promise;
+    this.loadingTask = pdfjsLib.getDocument(params);
+    this.pdf = await this.loadingTask.promise;
     this.pageCount = this.pdf.numPages;
     await this.renderPage(1);
   }
@@ -77,7 +79,8 @@ export class PdfReaderAdapter implements ReaderEngine {
   }
 
   destroy(): void {
-    void this.pdf?.destroy();
+    void this.loadingTask?.destroy();
+    this.loadingTask = null;
     this.pdf = null;
     this.canvas?.remove();
     this.canvas = null;

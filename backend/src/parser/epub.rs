@@ -31,10 +31,10 @@ fn find_opf_path(container_xml: &[u8]) -> Option<String> {
     let mut buf = Vec::new();
     while let Ok(ev) = reader.read_event_into(&mut buf) {
         match ev {
-            Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"rootfile" => {
+            Event::Empty(e) | Event::Start(e) if e.local_name().into_inner() == "rootfile" => {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"full-path" {
-                        return String::from_utf8(attr.value.into_owned()).ok();
+                    if attr.key.into_inner() == "full-path" {
+                        return Some(attr.value.into_owned());
                     }
                 }
             }
@@ -77,28 +77,36 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
         return Ok(result);
     };
 
-    let mut reader = Reader::from_reader(opf_bytes.as_slice());
-    let mut buf = Vec::new();
+    let opf_str = match std::str::from_utf8(&opf_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            tracing::warn!("epub opf is not valid utf-8, degrading gracefully");
+            return Ok(result);
+        }
+    };
+
+    let mut reader = Reader::from_str(opf_str);
     let mut current_tag: Option<String> = None;
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut cover_id: Option<String> = None;
     let mut cover_href: Option<String> = None;
     let mut ncx_href: Option<String> = None;
+    let mut text_buf = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                current_tag = Some(local);
+                current_tag = Some(e.local_name().into_inner().to_string());
+                text_buf.clear();
             }
             Ok(Event::Empty(e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let local = e.local_name().into_inner();
                 if local == "meta" {
                     let (mut name, mut content) = (None, None);
                     for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            b"name" => name = Some(String::from_utf8_lossy(&a.value).to_string()),
-                            b"content" => content = Some(String::from_utf8_lossy(&a.value).to_string()),
+                        match a.key.into_inner() {
+                            "name" => name = Some(a.value.into_owned()),
+                            "content" => content = Some(a.value.into_owned()),
                             _ => {}
                         }
                     }
@@ -108,11 +116,11 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
                 } else if local == "item" {
                     let (mut id, mut href, mut props, mut media) = (None, None, None, None);
                     for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            b"id" => id = Some(String::from_utf8_lossy(&a.value).to_string()),
-                            b"href" => href = Some(String::from_utf8_lossy(&a.value).to_string()),
-                            b"properties" => props = Some(String::from_utf8_lossy(&a.value).to_string()),
-                            b"media-type" => media = Some(String::from_utf8_lossy(&a.value).to_string()),
+                        match a.key.into_inner() {
+                            "id" => id = Some(a.value.into_owned()),
+                            "href" => href = Some(a.value.into_owned()),
+                            "properties" => props = Some(a.value.into_owned()),
+                            "media-type" => media = Some(a.value.into_owned()),
                             _ => {}
                         }
                     }
@@ -128,10 +136,24 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
                 }
             }
             Ok(Event::Text(t)) => {
-                if let (Some(tag), Ok(text)) = (current_tag.as_deref(), t.unescape()) {
-                    let val = text.trim();
+                if current_tag.is_some() {
+                    text_buf.push_str(&t.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if current_tag.is_some() {
+                    if let Ok(Some(ch)) = r.resolve_char_ref() {
+                        text_buf.push(ch);
+                    } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(&r.into_inner()) {
+                        text_buf.push_str(ent);
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(tag) = current_tag.take() {
+                    let val = text_buf.trim();
                     if !val.is_empty() {
-                        match tag {
+                        match tag.as_str() {
                             "title" if result.title == fallback_title => result.title = val.to_string(),
                             "creator" => result.authors.push(val.to_string()),
                             "publisher" => result.publisher = Some(val.to_string()),
@@ -143,8 +165,8 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
                         }
                     }
                 }
+                text_buf.clear();
             }
-            Ok(Event::End(_)) => current_tag = None,
             Ok(Event::Eof) => break,
             Err(e) => {
                 tracing::warn!(error = %e, "malformed opf xml, using partial metadata");
@@ -152,7 +174,6 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
             }
             _ => {}
         }
-        buf.clear();
     }
 
     if let Some(href) = cover_href.or_else(|| cover_id.and_then(|id| manifest.get(&id).cloned())) {
@@ -176,37 +197,59 @@ pub fn parse_epub(path: &Path, fallback_title: &str) -> Result<ParsedBook, AppEr
 }
 
 fn parse_ncx_toc(bytes: &[u8]) -> Vec<TocNode> {
-    let mut reader = Reader::from_reader(bytes);
-    let mut buf = Vec::new();
+    let Ok(ncx_str) = std::str::from_utf8(bytes) else {
+        return vec![];
+    };
+    let mut reader = Reader::from_str(ncx_str);
     let mut out = Vec::new();
     let mut in_text = false;
+    let mut pending_src: Option<String> = None;
     let mut label = String::new();
-    while let Ok(ev) = reader.read_event_into(&mut buf) {
+    while let Ok(ev) = reader.read_event() {
         match ev {
-            Event::Start(e) if e.local_name().as_ref() == b"text" => {
+            Event::Start(e) if e.local_name().into_inner() == "text" => {
                 in_text = true;
                 label.clear();
             }
-            Event::Text(t) if in_text => {
-                if let Ok(s) = t.unescape() {
-                    label.push_str(s.trim());
+            Event::Text(t) if in_text => label.push_str(t.xml10_content().trim()),
+            Event::GeneralRef(r) if in_text => {
+                if let Ok(Some(ch)) = r.resolve_char_ref() {
+                    label.push(ch);
+                } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(&r.into_inner()) {
+                    label.push_str(ent);
                 }
             }
-            Event::End(e) if e.local_name().as_ref() == b"text" => in_text = false,
-            Event::Empty(e) if e.local_name().as_ref() == b"content" => {
-                for a in e.attributes().flatten() {
-                    if a.key.as_ref() == b"src" && !label.is_empty() {
-                        out.push(TocNode {
-                            label: label.clone(),
-                            href: String::from_utf8_lossy(&a.value).to_string(),
-                        });
-                    }
+            Event::End(e) if e.local_name().into_inner() == "text" => in_text = false,
+            Event::Empty(e) if e.local_name().into_inner() == "content" => {
+                let src = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.into_inner() == "src")
+                    .map(|a| a.value.into_owned());
+                match (src, label.is_empty()) {
+                    (Some(src), false) => out.push(TocNode { label: label.clone(), href: src }),
+                    (Some(src), true) => pending_src = Some(src),
+                    (None, _) => {}
+                }
+            }
+            Event::Start(e) if e.local_name().into_inner() == "content" => {
+                let src = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.into_inner() == "src")
+                    .map(|a| a.value.into_owned());
+                if let Some(src) = src {
+                    pending_src = Some(src);
+                }
+            }
+            Event::End(e) if e.local_name().into_inner() == "navPoint" => {
+                if let (Some(src), false) = (pending_src.take(), label.is_empty()) {
+                    out.push(TocNode { label: label.clone(), href: src });
                 }
             }
             Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
     out
 }

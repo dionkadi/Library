@@ -2,7 +2,7 @@ use super::jwt::sign_access_token;
 use super::password::{hash_password, verify_password};
 use crate::db::{new_id, now_ms, DbPools};
 use crate::error::AppError;
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 

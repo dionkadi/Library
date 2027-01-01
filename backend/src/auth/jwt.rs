@@ -28,21 +28,17 @@ pub fn sign_access_token(user_id: &str, role: &str, secret: &str) -> Result<Stri
         role: role.to_string(),
         exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| AppError::Internal(format!("jwt sign: {e}")))
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| AppError::Internal(format!("jwt key: {e}")))?;
+    encode(&Header::default(), &claims, &key)
+        .map_err(|e| AppError::Internal(format!("jwt sign: {e}")))
 }
 
 pub fn verify_access_token(token: &str, secret: &str) -> Result<AuthUser, AppError> {
-    let data = decode::<AccessClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| AppError::Unauthorized("invalid or expired access token".into()))?;
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| AppError::Internal(format!("jwt key: {e}")))?;
+    let data = decode::<AccessClaims>(token, &key, &Validation::default())
+        .map_err(|_| AppError::Unauthorized("invalid or expired access token".into()))?;
     Ok(AuthUser {
         user_id: data.claims.sub,
         role: data.claims.role,
