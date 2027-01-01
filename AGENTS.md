@@ -33,13 +33,14 @@ books/
 │   │   └── sync/                # Monotonic delta push/pull + reading_sessions stats
 │   └── tests/                   # Integration & hardening tests (in-memory SQLite + temp LocalDisk)
 ├── web/                         # React 19 + TypeScript + Vite 8 + Tailwind 4 + PWA
+│   ├── public/                  # PWA icons (icon.svg, pwa-192/512.png, apple-touch-icon.png)
 │   ├── src/
 │   │   ├── api/                 # Fetch client with auto refresh + authenticated blob fetch
-│   │   ├── engine/              # ReaderEngine interface, foliate-js EPUB, PDF.js Range PDF, CFI fallback
-│   │   ├── sync/                # Dexie IndexedDB, OPFS LRU cache, singleton SyncEngine, 60s timer
-│   │   ├── workers/             # Web Worker SHA-256 hashing
-│   │   └── features/            # auth, shelf (+ coverCache), upload (+ pdfCover), reader, notes, stats, admin
-│   └── e2e/                     # Playwright E2E smoke suite
+│   │   ├── engine/              # ReaderEngine interface, foliate-js EPUB, PDF.js Range PDF, search/outline/CFI fallback
+│   │   ├── sync/                # Dexie IndexedDB (v2 incl. shelfBooks), OPFS/Cache LRU, singleton SyncEngine, 60s timer
+│   │   ├── workers/             # Web Worker 4 MB chunked SHA-256 hashing
+│   │   └── features/            # auth, shelf (+ coverCache/BookDetailModal), upload (+ batch XHR/pdfCover), reader, notes, stats, settings, admin
+│   └── e2e/                     # Playwright E2E regression suite
 ├── deploy/                      # Dockerfile, docker-compose.yml, docker-compose.build.yml, litestream.yml, .env.example
 └── docs/                        # Specs, implementation plans, deployment & backup guide
 ```
@@ -81,7 +82,7 @@ Do **not** break these invariants when adding features or fixing bugs:
 ### 4.1 1C 2G VPS Resource Guardrails
 - **Tokio runtime (`backend/src/main.rs`):** Keep `worker_threads(2)` and `max_blocking_threads(2)`.
 - **CPU-heavy work:** Run Argon2id hashing, EPUB/PDF parsing, and cover decoding/resizing inside `tokio::task::spawn_blocking`. Keep the background parse worker strictly single-concurrency (`Semaphore::new(1)`).
-- **Streaming I/O:** Never load full EPUB/PDF files into RAM (`tokio::fs::read`) in storage endpoints or parsers. Use `ReaderStream` for local downloads and RAII `TempFileGuard` temp files for parsing.
+- **Streaming I/O & PDF RAM cap:** Never load full large EPUB/PDF files into RAM (`tokio::fs::read` or unbounded `lopdf::Document::load`, capped at `40 MB` in `backend/src/parser/pdf.rs`). Use `ReaderStream` for local downloads and RAII temp file guards (`TempFileGuard` / `TempUploadGuard`) for parsing, cover reads, and uploads.
 - **No on-VPS Rust compilation:** Keep `deploy/docker-compose.yml` image-only (`ghcr.io/...`) and keep `build:` isolated in `deploy/docker-compose.build.yml`. Images are built in GitHub Actions CI.
 - **Image alignment:** Keep `deploy/Dockerfile` builder and runtime on matching Debian releases (`debian:trixie-slim`) to avoid glibc mismatches, and keep `library` + `litestream` aligned on `user: "1000:1000"`.
 
@@ -95,7 +96,7 @@ Do **not** break these invariants when adding features or fixing bugs:
 ### 4.3 Security, Privacy & Compression Invariants
 - **Argon2id:** Keep OWASP-compliant 1C2G-safe parameters (`m=19_456 KiB, t=2, p=1`).
 - **Refresh sessions:** Refresh tokens are stored hashed (SHA-256) in `sessions`, sent via `HttpOnly; SameSite=Lax` cookie, rotated on every refresh, and immediately revoked on replay detection.
-- **Multi-account logout hygiene:** Logout (`web/src/App.tsx`) must call `syncEngine.invalidate()`, `await clearUserData()`, and `clearCoverUrlCache()` so switching accounts on a shared device never leaks books, notes, covers, or pending outbox mutations—and never lets an in-flight pull repopulate cleared tables.
+- **Multi-account logout hygiene:** Logout (`web/src/App.tsx`) must call `syncEngine.invalidate()`, `await clearUserData()` (including `shelfBooks` and `cachedFiles`), `await clearOfflineCache()`, and `clearCoverUrlCache()` so switching accounts on a shared device never leaks books, notes, covers, offline files, or pending outbox mutations—and never lets an in-flight pull repopulate cleared tables.
 - **Private covers & compression:** Covers are served authenticated via `/api/books/{book_id}/cover?v={cover_key}` with `Cache-Control: private, max-age=31536000, immutable`. `compression_predicate()` must exclude `NotForContentType::IMAGES`, `application/epub+zip`, `application/pdf`, and `206 Partial Content`.
 - **Headers & CSP (`backend/src/api/middleware.rs`):** Preserve `X-Robots-Tag: noindex, nofollow`, `/robots.txt` (`Disallow: /`), and CSP directives including `worker-src 'self' blob:` and `font-src 'self' blob: data:`. Keep EPUB script stripping active.
 - **Cover bomb guard (`backend/src/parser/cover.rs`):** Always validate dimensions (`<= 6000x6000`) via `into_dimensions()` before decoding cover images.

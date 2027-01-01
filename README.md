@@ -6,17 +6,18 @@
 
 ## 核心特性
 
-### 子项目 1：核心底座（已完成并通过多轮审查）
-- **邀请制多用户与安全会话**：支持一次性 `BOOTSTRAP_TOKEN` 初始化管理员、一次性邀请码注册、Argon2id（`19 MiB / t=2 / p=1`）密码哈希、JWT + 轮换 Refresh Cookie（含重放检测与多设备会话管理），退出登录自动清理本地业务库与封面缓存防共享设备串号。
-- **全局去重入库与流式解析**：客户端 Web Worker 计算 SHA-256 实现全局秒传去重；PDF 在客户端生成 400px WebP 封面卸载服务端压力；后端采用单并发 `Semaphore(1)` 流式解析 EPUB/PDF 元数据、目录与防解压炸弹（≤6000×6000）WebP 封面，并自动每日清理孤儿文件。
+### 子项目 1：核心底座与体验打磨（已完成并通过全栈/E2E 回归验证）
+- **邀请制多用户、个人设置与安全会话**：支持一次性 `BOOTSTRAP_TOKEN`（常量时间摘要校验）初始化管理员、一次性邀请码注册、Argon2id（`19 MiB / t=2 / p=1`）密码哈希、JWT + 轮换 Refresh Cookie（含重放检测与限流）；所有成员均可在 `/settings` 查看可读设备名、当前设备标记、强制下线及离线缓存空间占用；退出登录自动清理本地业务库、离线书籍缓存与封面缓存防共享设备串号。
+- **批量去重入库与低内存流式解析**：支持多文件排队上传、真实 XHR 字节进度与中断取消，客户端 Web Worker 4 MB 分块流式计算 SHA-256（防移动端大文件 OOM）实现全局秒传与断点续传；PDF 在客户端生成 400px WebP 封面；后端采用单并发 `Semaphore(1)` 流式解析 EPUB/PDF（支持中文 UTF-16BE PDF 元数据、40 MB 内存解析红线与防解压炸弹 `<=6000×6000` WebP 封面），并自动每日清理孤儿文件。
 - **双格式深度阅读（EPUB 为主，PDF 为辅）**：
-  - **EPUB（`foliate-js`）**：分页/滚动双模式、字体/字号/行距/主题切换、独立 SVG `Overlayer` 多色高亮、划词选区、EPUB 脚本剥离与 CFI 失效时的上下文模糊自愈重定位。
-  - **PDF（`PDF.js`）**：R2 HTTP Range（128 KB）分片按页加载、直接从已读页恢复、`TextLayer` 选字划线与归一化 SVG 高亮层。
-- **离线优先 PWA 与跨设备增量同步**：
-  - 本地双层缓存（Dexie IndexedDB + `useLiveQuery` 实时视图 + OPFS 500 MB LRU 书籍缓存）。
-  - 单调游标增量同步（`POST /api/sync/push` + `GET /api/sync/pull`），覆盖**阅读进度（含 `pagehide` keepalive 兜底与跨设备跳转提示）**、**划线笔记（软删除与 FTS5 全文检索）**与**有效阅读时长统计**（剔除切后台与 60 秒无操作空闲）。
+  - **EPUB（`foliate-js`）**：分页/滚动双模式、纯白/纸张/夜读/纯黑全界面主题（含深色浮层与抽屉）、字体/字号/行距/版宽/段落对齐（含英文连字符）、仿真纸页翻页与键盘极速翻页、书内全文搜索、弹窗脚注、图片灯箱、独立 SVG `Overlayer` 多色高亮（正文点击原地编辑/换色/删除）、屏幕常亮（Wake Lock）、EPUB 脚本剥离与 CFI 失效自愈。
+  - **PDF（`PDF.js`）**：R2 HTTP Range（128 KB）分片按页加载、直接从已读页恢复、真实 PDF 书签大纲目录、点击页码直达跳转、夜读/纯黑反色护眼滤镜、`TextLayer` 选字划线与可点击归一化 SVG 高亮层。
+- **书架管理、离线优先 PWA 与跨设备增量同步**：
+  - 书架支持「继续阅读」焦点卡片、状态自动流转（未读→在读与读完提示）、自定义书架分组、书籍详情与元数据编辑/原书下载、0ms 本地即时筛选 + 后端 SQLite FTS5 `trigram` 中英文子串搜索。
+  - 笔记中心支持安全 Markdown 渲染预览与点击编辑、按书籍分组、一键导出 `.md`、每日重温及 `?note=` 锚点深链直达原文高亮。
+  - 路由与阅读引擎按需懒加载（首屏主包 ~382 KB / gzip 122 KB）、完整 PWA 图标与移动端触控优化、Dexie IndexedDB + OPFS/Cache API 双层离线缓存；单调游标增量同步覆盖进度（含卸载即时 flush 与 `pagehide` keepalive）、划线笔记、自定义书架与按本地时区聚合的阅读热力图统计。
 - **可插拔存储与零端口暴露部署**：
-  - 统一异步 `Storage` trait，生产默认 **Cloudflare R2** 预签名直传直下（零 VPS 大文件流量、零 R2 出站费），本地开发无缝切换 **LocalDisk**（流式 `ReaderStream` + HTTP Range）。
+  - 统一异步 `Storage` trait，生产默认 **Cloudflare R2** 预签名直传直下（零 VPS 大文件流量、零 R2 出站费，流式下载采用连接/读取分段超时），本地开发无缝切换 **LocalDisk**（流式 `ReaderStream` + HTTP Range + RAII 临时文件清理）。
   - 配合 **Cloudflare Tunnel**（零公网端口）+ **Litestream v0.5**（SQLite 实时备份至独立 R2 桶）+ **rclone crypt**（每日端到端加密备份至 Google Drive）。
 
 ### 演进路线（已在数据模型与插件槽位预留扩展）
@@ -54,15 +55,16 @@ books/
 │   │   ├── parser/              # 流式 EPUB / PDF 解析与防炸弹 WebP 封面缩放
 │   │   ├── storage/             # Storage trait（Cloudflare R2 & LocalDisk）
 │   │   └── sync/                # 进度、笔记与阅读时长单调游标增量同步
-│   └── tests/                   # 集成测试与加固回归测试（11 项）
+│   └── tests/                   # 集成测试与加固回归测试（30 项）
 ├── web/                         # React + TypeScript + Vite 离线优先 PWA
+│   ├── public/                  # PWA 图标集（icon.svg / pwa-192 / pwa-512 / apple-touch-icon）
 │   ├── src/
 │   │   ├── api/                 # 自动续期 HTTP 客户端与鉴权 Blob 拉取
-│   │   ├── engine/              # ReaderEngine 抽象（foliate-js / PDF.js / CFI 自愈 / ActionRegistry）
-│   │   ├── sync/                # Dexie IndexedDB、OPFS LRU、单例 SyncEngine、60s 空闲计时器
-│   │   ├── workers/             # Web Worker SHA-256 哈希计算
-│   │   └── features/            # 认证、书架（含封面缓存）、上传、阅读器、笔记、统计、管理后台
-│   └── e2e/                     # Playwright 端到端冒烟测试
+│   │   ├── engine/              # ReaderEngine 抽象（foliate-js / PDF.js / 大纲 / 脚注 / 检索 / CFI 自愈）
+│   │   ├── sync/                # Dexie IndexedDB (v2)、OPFS/Cache LRU、单例 SyncEngine、60s 空闲计时器
+│   │   ├── workers/             # Web Worker 4 MB 分块流式 SHA-256 哈希计算
+│   │   └── features/            # 认证、书架（含自定义分组/详情）、批量上传、阅读器、笔记、统计、个人设置、管理后台
+│   └── e2e/                     # Playwright 端到端回归测试
 ├── deploy/                      # Dockerfile、docker-compose.yml、docker-compose.build.yml、litestream.yml、.env.example
 └── docs/
     ├── deployment-and-backup.md # VPS 生产部署与 Google Drive 自动加密备份手册
@@ -128,3 +130,4 @@ cd deploy && docker compose -f docker-compose.yml -f docker-compose.build.yml up
 - **VPS 部署与 Google Drive 加密备份手册**：[docs/deployment-and-backup.md](docs/deployment-and-backup.md)
 - **架构设计规格书（子项目 1）**：[docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md](docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md)
 - **分步骤实现计划（子项目 1）**：[docs/superpowers/plans/2027-01-01-personal-ebook-library.md](docs/superpowers/plans/2027-01-01-personal-ebook-library.md)
+- **体验、性能与后端加固路线图（已落地）**：[docs/superpowers/plans/2027-01-02-ux-performance-hardening-roadmap.md](docs/superpowers/plans/2027-01-02-ux-performance-hardening-roadmap.md)
