@@ -6,21 +6,22 @@
 
 ## 核心特性
 
-### 子项目 1：核心底座（当前设计阶段）
-- **邀请制多用户与文件去重**：管理员可生成一次性邀请码；底层电子书按 SHA-256 全局内容寻址秒传去重，个人书架、书单、进度与笔记按用户完全隔离。
+### 子项目 1：核心底座（已完成并通过多轮审查）
+- **邀请制多用户与安全会话**：支持一次性 `BOOTSTRAP_TOKEN` 初始化管理员、一次性邀请码注册、Argon2id（`19 MiB / t=2 / p=1`）密码哈希、JWT + 轮换 Refresh Cookie（含重放检测与多设备会话管理），退出登录自动清理本地业务库与封面缓存防共享设备串号。
+- **全局去重入库与流式解析**：客户端 Web Worker 计算 SHA-256 实现全局秒传去重；PDF 在客户端生成 400px WebP 封面卸载服务端压力；后端采用单并发 `Semaphore(1)` 流式解析 EPUB/PDF 元数据、目录与防解压炸弹（≤6000×6000）WebP 封面，并自动每日清理孤儿文件。
 - **双格式深度阅读（EPUB 为主，PDF 为辅）**：
-  - EPUB 基于 **`foliate-js`**，支持分页/滚动双模式、自定义字体/字号/主题、独立 SVG Overlayer 多色高亮与沙箱防 XSS。
-  - PDF 基于 **`PDF.js`**，支持 R2 HTTP Range 分片按页加载与文本选区高亮，并在客户端直接生成 WebP 封面以减轻服务器负载。
+  - **EPUB（`foliate-js`）**：分页/滚动双模式、字体/字号/行距/主题切换、独立 SVG `Overlayer` 多色高亮、划词选区、EPUB 脚本剥离与 CFI 失效时的上下文模糊自愈重定位。
+  - **PDF（`PDF.js`）**：R2 HTTP Range（128 KB）分片按页加载、直接从已读页恢复、`TextLayer` 选字划线与归一化 SVG 高亮层。
 - **离线优先 PWA 与跨设备增量同步**：
-  - 本地双层缓存（IndexedDB 存结构化元数据与 Outbox 变更队列 + OPFS 存书籍文件与 LRU 自动管理）。
-  - 统一单调游标增量同步（`POST /api/sync/push` + `GET /api/sync/pull`），涵盖**阅读进度（CFI / 页码）**、**划线笔记（支持软删除与上下文自愈重定位）**及**有效阅读时长统计**（剔除切后台与 60 秒无操作空闲）。
+  - 本地双层缓存（Dexie IndexedDB + `useLiveQuery` 实时视图 + OPFS 500 MB LRU 书籍缓存）。
+  - 单调游标增量同步（`POST /api/sync/push` + `GET /api/sync/pull`），覆盖**阅读进度（含 `pagehide` keepalive 兜底与跨设备跳转提示）**、**划线笔记（软删除与 FTS5 全文检索）**与**有效阅读时长统计**（剔除切后台与 60 秒无操作空闲）。
 - **可插拔存储与零端口暴露部署**：
-  - 后端抽象统一 `Storage` trait，生产默认 **Cloudflare R2** 预签名直传直下（零 VPS 大文件流量、零 R2 出站费），本地开发无缝切换 **LocalDisk**。
-  - 通过 **Cloudflare Tunnel** 零端口暴露接入，配合 **Litestream** 将 SQLite 实时流式备份至独立 R2 备份桶。
+  - 统一异步 `Storage` trait，生产默认 **Cloudflare R2** 预签名直传直下（零 VPS 大文件流量、零 R2 出站费），本地开发无缝切换 **LocalDisk**（流式 `ReaderStream` + HTTP Range）。
+  - 配合 **Cloudflare Tunnel**（零公网端口）+ **Litestream v0.5**（SQLite 实时备份至独立 R2 桶）+ **rclone crypt**（每日端到端加密备份至 Google Drive）。
 
 ### 演进路线（已在数据模型与插件槽位预留扩展）
-- **子项目 2：AI 伴读引擎** — 划词 AI 解释/翻译、章节总结、基于 `SQLite FTS5 + sqlite-vec` 混合检索的整书问答（RAG）。
-- **子项目 3：知识库联动与生态** — 划线与读书笔记自动导出/同步至 Obsidian / Notion / Markdown，并支持按需封装为 Tauri v2 原生桌面/移动应用。
+- **子项目 2：AI 伴读引擎** — 划词 AI 解释/翻译、章节总结、基于 `SQLite FTS5 + sqlite-vec` 混合检索的整书问答（RAG），复用 `book_files.text_indexed_at` 与 `readerActionRegistry`。
+- **子项目 3：知识库联动与生态** — 划线与读书笔记自动导出/同步至 Obsidian / Notion / Markdown（复用 `annotations.external_ref_json`），按需扩展 OPDS 与 Tauri v2 原生壳。
 
 ---
 
@@ -28,64 +29,84 @@
 
 | 层级 | 技术选型 | 设计考量 |
 | :--- | :--- | :--- |
-| **后端** | Rust + Axum 0.8 + Tokio + Tower-HTTP | 无 GC、超低内存占用（~15–30 MB）、高吞吐 |
-| **数据库与搜索** | SQLx 0.8 + SQLite（WAL + FTS5，读写双池隔离） | 单文件零额外进程，平滑演进至 `sqlite-vec` |
-| **解析与存储** | `zip` + `quick-xml` + `lopdf` + `image` + `rusty-s3` | 单并发流式解析，无重型 C/Calibre/Poppler 依赖 |
-| **前端与阅读器** | React + TypeScript + Vite PWA + `foliate-js` + `PDF.js` | 一套代码覆盖手机/平板/PC，离线优先 |
-| **本地缓存** | Dexie.js（IndexedDB）+ OPFS（LRU 管理） | 断网秒开书籍与记笔记，恢复联网自动同步 |
-| **部署与备份** | Docker Compose + `cloudflared` + `litestream` + Cloudflare R2 | 零公网端口暴露，CI 异地编译镜像，秒级 RPO 备份 |
+| **后端** | Rust 2024 + Axum 0.8 + Tokio + Tower-HTTP | 无 GC、超低内存占用（~15–30 MB）、高吞吐 |
+| **数据库与搜索** | SQLx 0.9 + SQLite（WAL + FTS5，读写双池隔离） | 单文件零额外进程，平滑演进至 `sqlite-vec` |
+| **解析与存储** | `zip` + `quick-xml` + `lopdf` + `image` + `rusty-s3` | 单并发流式解析，无重型 Calibre / Poppler 依赖 |
+| **前端与阅读器** | React 19 + TypeScript + Vite 8 PWA + `foliate-js` 1.0 + `pdfjs-dist` 6 | 一套代码覆盖手机/平板/PC，离线优先 |
+| **本地缓存** | Dexie 4（`dexie-react-hooks`）+ OPFS（LRU 管理） | 断网秒开书籍与记笔记，恢复联网自动同步 |
+| **部署与备份** | Docker Compose + `cloudflared` + `litestream` v0.5 + Cloudflare R2 + `rclone crypt` | 零公网端口暴露，CI 异地编译镜像，跨云 3-2-1 加密备份 |
 
 ---
 
-## 项目目录规划
+## 项目目录结构
 
 ```text
 books/
+├── AGENTS.md                    # 工程约束、架构红线与 Agent 协作指南
 ├── backend/                     # Rust 后端服务（Axum + SQLx + rust-embed）
 │   ├── migrations/              # SQLx SQL 迁移文件
-│   └── src/
-│       ├── api/                 # HTTP 路由、中间件、内嵌 PWA 托管
-│       ├── auth/                # 邀请制认证、Argon2id、JWT + Refresh 会话
-│       ├── db/                  # SQLite 读写双连接池与 PRAGMA 初始化
-│       ├── jobs/                # SQLite 持久化任务表 + 单并发 Worker + GC
-│       ├── library/             # 书籍去重、书架/书单与 FTS5 搜索
-│       ├── parser/              # 流式 EPUB / PDF 元数据解析与封面缩放
-│       ├── storage/             # Storage trait（Cloudflare R2 & LocalDisk）
-│       └── sync/                # 进度、笔记与阅读时长增量同步引擎
+│   ├── src/
+│   │   ├── api/                 # HTTP 路由、安全头/限流/压缩中间件、内嵌 PWA 托管
+│   │   ├── auth/                # 邀请制认证、Argon2id、JWT + 轮换 Refresh 会话
+│   │   ├── db/                  # SQLite 读写双连接池、PRAGMA 初始化、游标推进
+│   │   ├── jobs/                # SQLite 持久化任务表、单并发解析 Worker、每日孤儿 GC
+│   │   ├── library/             # 秒传去重、上传状态机、个人书架与 FTS5 搜索
+│   │   ├── parser/              # 流式 EPUB / PDF 解析与防炸弹 WebP 封面缩放
+│   │   ├── storage/             # Storage trait（Cloudflare R2 & LocalDisk）
+│   │   └── sync/                # 进度、笔记与阅读时长单调游标增量同步
+│   └── tests/                   # 集成测试与加固回归测试（11 项）
 ├── web/                         # React + TypeScript + Vite 离线优先 PWA
-│   └── src/
-│       ├── api/                 # HTTP 客户端与会话自动刷新
-│       ├── engine/              # ReaderEngine 抽象（foliate-js / PDF.js）
-│       ├── sync/                # IndexedDB + OPFS LRU + Outbox + 计时器
-│       └── features/            # 书架、上传、阅读器、笔记、统计、管理后台
-├── deploy/                      # Dockerfile、docker-compose.yml、litestream.yml
+│   ├── src/
+│   │   ├── api/                 # 自动续期 HTTP 客户端与鉴权 Blob 拉取
+│   │   ├── engine/              # ReaderEngine 抽象（foliate-js / PDF.js / CFI 自愈 / ActionRegistry）
+│   │   ├── sync/                # Dexie IndexedDB、OPFS LRU、单例 SyncEngine、60s 空闲计时器
+│   │   ├── workers/             # Web Worker SHA-256 哈希计算
+│   │   └── features/            # 认证、书架（含封面缓存）、上传、阅读器、笔记、统计、管理后台
+│   └── e2e/                     # Playwright 端到端冒烟测试
+├── deploy/                      # Dockerfile、docker-compose.yml、docker-compose.build.yml、litestream.yml、.env.example
 └── docs/
-    └── superpowers/specs/       # 架构设计规格书
+    ├── deployment-and-backup.md # VPS 生产部署与 Google Drive 自动加密备份手册
+    └── superpowers/
+        ├── specs/               # 架构设计规格书
+        └── plans/               # 分步骤实现计划
 ```
 
 ---
 
-## 设计文档
+## 本地开发与测试
 
-- 完整架构规格书（子项目 1）：[docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md](docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md)
+```bash
+# 1. 运行前端单测并构建（后端 rust-embed 依赖 web/dist，构建 Rust Release 前需先构建前端）
+cd web && npm ci && npm test && npm run build
+
+# 2. 运行后端集成与加固测试（纯内存 SQLite + 临时本地目录，无需配置 R2）
+cd backend && cargo test
+
+# 3. 本地双终端联调（使用本地磁盘存储）
+# 终端 A：启动 Rust 后端
+cd backend && \
+  JWT_SECRET="dev-jwt-secret-at-least-thirty-two-bytes-long" \
+  BOOTSTRAP_TOKEN="dev-bootstrap" \
+  COOKIE_SECURE="false" \
+  STORAGE_BACKEND="local" \
+  cargo run
+
+# 终端 B：启动 Vite 开发服务器（自动代理 /api -> 127.0.0.1:8080）
+cd web && npm run dev
+```
 
 ---
 
-## 部署架构概览（1C 2G VPS + Cloudflare）
+## 生产部署（1C 2G VPS + Cloudflare）
 
-1. **构建方式**：通过 GitHub Actions CI 编译前端与交叉构建 Rust Release 镜像（避免在 1C 2G VPS 上原地编译触发 OOM），推送至容器仓库。
-2. **VPS 运行**：仅运行 `library`（限制 512 MB 内存）+ `cloudflared` + `litestream` 三个容器，关闭公网 80/443 端口。
-3. **存储与备份**：
-   - R2 主桶（私有）：存储 EPUB/PDF 源文件与 WebP 封面。
-   - R2 备份桶（独立私有）：由 `litestream` 实时同步 SQLite WAL 日志。
-4. **宿主机建议**：开启 2 GB ZRAM 或 Swap，配置 Docker 日志轮转（`max-size: 10m`, `max-file: 3`）。
+详细步骤（含宿主机 Swap/防火墙初始化、Cloudflare R2 CORS/Tunnel/Cache Rules、以及 **Google Drive 自动端到端加密备份**）请直接查看 **[docs/deployment-and-backup.md](docs/deployment-and-backup.md)**。
 
-### Docker Compose 启动步骤
+快速启动命令（镜像由 `.github/workflows/ci.yml` 自动构建推送至 GHCR）：
 
 ```bash
 # 1. 准备环境变量文件（deploy/.env 已被 .gitignore 忽略）
 cp deploy/.env.example deploy/.env
-#    编辑 deploy/.env，至少填写 GHCR_OWNER、JWT_SECRET、R2_*、BACKUP_R2_*、CF_TUNNEL_TOKEN
+#    编辑 deploy/.env，填写 GHCR_OWNER、JWT_SECRET、R2_*、BACKUP_R2_*、CF_TUNNEL_TOKEN
 
 # 2. 准备数据目录（uid/gid 1000，与容器内 appuser / litestream 一致）
 mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
@@ -97,10 +118,13 @@ cd deploy && docker compose pull && docker compose up -d --no-build
 cd deploy && docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-> 注意：`deploy/docker-compose.yml` 中所有必需变量均使用 `${VAR:?提示}` 语法，未配置时 Compose 会直接给出明确报错，而不会拼出 `ghcr.io//...` 之类的非法镜像名。
+> 注意：`deploy/docker-compose.yml` 中所有必需变量均使用 `${VAR:?提示}` 语法，未配置时 Compose 会直接报错提醒；完成首次管理员初始化后，请清空 `.env` 中的 `BOOTSTRAP_TOKEN` 并重启 `library` 容器。
 
 ---
 
-## 当前状态
+## 文档导航
 
-目前已完成 **子项目 1 的架构设计与正式规格书编写**，正在等待规格书审阅，随后将拆解详细实现计划并启动开发。
+- **Agent 与开发约束指南**：[AGENTS.md](AGENTS.md)
+- **VPS 部署与 Google Drive 加密备份手册**：[docs/deployment-and-backup.md](docs/deployment-and-backup.md)
+- **架构设计规格书（子项目 1）**：[docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md](docs/superpowers/specs/2027-01-01-personal-ebook-library-design.md)
+- **分步骤实现计划（子项目 1）**：[docs/superpowers/plans/2027-01-01-personal-ebook-library.md](docs/superpowers/plans/2027-01-01-personal-ebook-library.md)

@@ -1,9 +1,9 @@
 # 个人跨设备电子图书馆（子项目 1：核心底座）架构设计规格书
 
 - **日期**：2027-01-01
-- **状态**：待审阅（Draft for User Review）
+- **状态**：已实现（Implemented — 子项目 1 已完成并通过审查）
 - **目标基础设施**：1 vCPU / 2 GB RAM / 30 GB SSD VPS + Cloudflare（DNS / Tunnel / R2 / CDN）
-- **核心技术栈**：Rust（Axum 0.8 + Tokio + SQLx 0.8 + SQLite WAL/FTS5） + React / TypeScript / Vite PWA（`foliate-js` + `PDF.js` + IndexedDB + OPFS）
+- **核心技术栈**：Rust 2024（Axum 0.8 + Tokio + SQLx 0.9 + SQLite WAL/FTS5） + React 19 / TypeScript / Vite 8 PWA（`foliate-js` 1.0 + `pdfjs-dist` 6 + Dexie 4 + OPFS）
 
 ---
 
@@ -109,9 +109,11 @@ books/
 │       ├── sync/                # Dexie (IndexedDB) + OPFS LRU 缓存 + Outbox 引擎 + 阅读计时器
 │       └── features/            # 登录/注册、书架、上传、阅读器、笔记中心、统计、管理后台
 ├── deploy/
-│   ├── Dockerfile               # 多阶段构建（Node 构建前端 + Rust 构建静态二进制）
-│   ├── docker-compose.yml       # library + cloudflared + litestream
-│   └── litestream.yml           # SQLite 实时备份至 R2 配置
+│   ├── Dockerfile               # 多阶段构建（Node 构建前端 + Rust 构建静态二进制，debian:trixie-slim 运行时）
+│   ├── docker-compose.yml       # library + cloudflared + litestream（生产仅拉取 CI 镜像）
+│   ├── docker-compose.build.yml # 本地源码构建覆盖配置（切勿在 1C 2G VPS 使用）
+│   ├── litestream.yml           # Litestream v0.5 单副本配置（SQLite 实时备份至 R2）
+│   └── .env.example             # 环境变量模板
 └── docs/
     └── superpowers/specs/       # 设计规格书
 ```
@@ -472,9 +474,9 @@ export interface ReaderAction {
 
 VPS 防火墙关闭 80/443（全流量走 Cloudflare Tunnel），运行 3 个容器（总常驻内存 < 100 MB）：
 
-- **`library`**：基于 GitHub Actions 多阶段构建的最小镜像（`debian:bookworm-slim` + 单静态 Rust 二进制内嵌 PWA），设置 `mem_limit: 512m`，挂载 `./data:/data`（SQLite 文件与可选本地对象目录）。
+- **`library`**：基于 GitHub Actions 多阶段构建的最小镜像（`debian:trixie-slim` + 单静态 Rust 二进制内嵌 PWA），以 `user: "1000:1000"` 运行，设置 `mem_limit: 512m`，挂载 `./data:/data`（SQLite 文件与可选本地对象目录）。
 - **`cloudflared`**：官方 `cloudflare/cloudflared:latest`，通过 `TUNNEL_TOKEN` 连接至 `http://library:8080`。
-- **`litestream`**：官方 `litestream/litestream:latest`，持续将 `/data/library.db` 的 WAL 日志同步至独立的私有 Cloudflare R2 备份桶（`s3://my-books-backup/library.db`），实现秒级 RPO 容灾。
+- **`litestream`**：官方 `litestream/litestream:latest`（v0.5 `replica:` 语法），以 `user: "1000:1000"` 运行，持续将 `/data/library.db` 的 WAL 日志同步至独立的私有 Cloudflare R2 备份桶（`s3://my-books-backup/library.db`），实现秒级 RPO 容灾。此外可通过 `rclone crypt` 将一致性快照与 R2 书库每日端到端加密备份至 Google Drive（详见 `docs/deployment-and-backup.md`）。
 
 **宿主机与 Cloudflare 配置清单**：
 1. **VPS 宿主机**：配置 2 GB ZRAM（或 Swap 文件）；Docker daemon 配置日志上限 `max-size: 10m`、`max-file: 3`，防止日志写爆 30 GB 磁盘。
