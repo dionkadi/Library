@@ -13,8 +13,8 @@ export default defineConfig({
         name: 'Personal Library',
         short_name: 'Library',
         display: 'standalone',
-        theme_color: '#111827',
-        background_color: '#ffffff',
+        theme_color: '#FAF8F4',
+        background_color: '#FAF8F4',
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}'],

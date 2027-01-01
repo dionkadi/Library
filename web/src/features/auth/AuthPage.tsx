@@ -1,8 +1,15 @@
 import { useState, type FormEvent } from 'react';
+import { BookOpen, KeyRound, Mail, User, Lock, Sparkles, AlertCircle, Loader2 } from 'lucide-react';
 import { apiClient, type AuthSession } from '../../api/client';
 import { syncEngine } from '../../sync/instance';
 
 type Tab = 'login' | 'bootstrap' | 'register';
+
+const TABS: Array<{ id: Tab; label: string; testId: string }> = [
+  { id: 'login', label: '登录', testId: 'login-tab' },
+  { id: 'bootstrap', label: '初始化', testId: 'bootstrap-tab' },
+  { id: 'register', label: '邀请注册', testId: 'register-tab' },
+];
 
 export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSession['user']) => void }) {
   const [tab, setTab] = useState<Tab>('login');
@@ -56,124 +63,184 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
     }
   }
 
+  const activeIndex = TABS.findIndex((t) => t.id === tab);
+
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-950 p-4">
-      <div className="w-full max-w-md rounded-2xl bg-slate-900 p-6 shadow-xl ring-1 ring-white/10">
-        <h1 className="text-xl font-semibold text-white mb-4">Personal Library</h1>
-        <div className="mb-4 flex gap-2 text-sm">
-          <button
-            type="button"
-            data-testid="login-tab"
-            className={`px-3 py-1.5 rounded-lg ${tab === 'login' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}
-            onClick={() => setTab('login')}
-          >
-            登录
-          </button>
-          <button
-            type="button"
-            data-testid="bootstrap-tab"
-            className={`px-3 py-1.5 rounded-lg ${tab === 'bootstrap' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}
-            onClick={() => setTab('bootstrap')}
-          >
-            初始化
-          </button>
-          <button
-            type="button"
-            data-testid="register-tab"
-            className={`px-3 py-1.5 rounded-lg ${tab === 'register' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}
-            onClick={() => setTab('register')}
-          >
-            邀请注册
-          </button>
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#FAF8F4] px-4 py-10">
+      {/* Subtle warm editorial vignette */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 0%, rgba(166, 75, 42, 0.08), transparent 55%)',
+        }}
+      />
+
+      <div className="modal-panel relative w-full max-w-[400px] rounded-2xl border border-stone-900/[0.08] bg-white p-7 shadow-xl shadow-stone-900/[0.06]">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-[#1C1917] text-[#FAF8F4] shadow-sm">
+            <BookOpen className="h-5 w-5" />
+          </div>
+          <h1 className="font-editorial text-2xl font-semibold text-[#1C1917]">Personal Library</h1>
+          <p className="mt-1 text-xs text-stone-500">
+            私有跨设备书房 · 离线优先与进度同步
+          </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3">
+        {/* Segmented tab bar with smooth sliding pill */}
+        <div className="relative mb-6 grid grid-cols-3 rounded-xl bg-[#F2EDE4] p-1">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-1 left-1 w-[calc((100%-8px)/3)] rounded-lg bg-white shadow-xs"
+            style={{
+              transform: `translateX(${activeIndex * 100}%)`,
+              transition: 'transform 220ms var(--ease-out)',
+            }}
+          />
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              data-testid={t.testId}
+              onClick={() => {
+                setTab(t.id);
+                setError(null);
+              }}
+              className={`pressable relative z-10 rounded-lg py-1.5 text-xs font-medium ${
+                tab === t.id ? 'text-[#1C1917]' : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3.5">
           {tab === 'login' && (
-            <label className="block text-sm text-slate-300">
+            <label className="block text-xs font-medium text-stone-700">
               用户名或邮箱
-              <input
-                aria-label="Username"
-                value={identifier}
-                onChange={(e) => setIdentifier(e.target.value)}
-                required
-                className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-              />
+              <div className="relative mt-1.5">
+                <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+                <input
+                  aria-label="Username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  required
+                  placeholder="输入用户名或邮箱"
+                  className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 text-sm text-[#1C1917] outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+                />
+              </div>
             </label>
           )}
 
           {tab === 'bootstrap' && (
-            <label className="block text-sm text-slate-300">
+            <label className="block text-xs font-medium text-stone-700">
               Bootstrap Token
-              <input
-                aria-label="Bootstrap Token"
-                value={bootstrapToken}
-                onChange={(e) => setBootstrapToken(e.target.value)}
-                required
-                className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-              />
+              <div className="relative mt-1.5">
+                <Sparkles className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+                <input
+                  aria-label="Bootstrap Token"
+                  value={bootstrapToken}
+                  onChange={(e) => setBootstrapToken(e.target.value)}
+                  required
+                  placeholder="服务端预设的初始化口令"
+                  className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 font-mono text-sm text-[#1C1917] outline-none placeholder:font-sans placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+                />
+              </div>
             </label>
           )}
 
           {tab === 'register' && (
-            <label className="block text-sm text-slate-300">
+            <label className="block text-xs font-medium text-stone-700">
               邀请码
-              <input
-                aria-label="Invite Code"
-                value={inviteCode}
-                onChange={(e) => setInviteCode(e.target.value)}
-                required
-                className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-              />
+              <div className="relative mt-1.5">
+                <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+                <input
+                  aria-label="Invite Code"
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  required
+                  placeholder="粘贴管理员发放的一次性邀请码"
+                  className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 font-mono text-sm text-[#1C1917] outline-none placeholder:font-sans placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+                />
+              </div>
             </label>
           )}
 
           {tab !== 'login' && (
             <>
-              <label className="block text-sm text-slate-300">
+              <label className="block text-xs font-medium text-stone-700">
                 用户名
-                <input
-                  aria-label="Username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  required
-                  className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-                />
+                <div className="relative mt-1.5">
+                  <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+                  <input
+                    aria-label="Username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    required
+                    placeholder="用于登录与展示的名称"
+                    className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 text-sm text-[#1C1917] outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+                  />
+                </div>
               </label>
-              <label className="block text-sm text-slate-300">
+              <label className="block text-xs font-medium text-stone-700">
                 Email
-                <input
-                  aria-label="Email"
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                  className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-                />
+                <div className="relative mt-1.5">
+                  <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+                  <input
+                    aria-label="Email"
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                    placeholder="you@example.com"
+                    className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 text-sm text-[#1C1917] outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+                  />
+                </div>
               </label>
             </>
           )}
 
-          <label className="block text-sm text-slate-300">
+          <label className="block text-xs font-medium text-stone-700">
             密码
-            <input
-              aria-label="Password"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              minLength={8}
-              className="mt-1 w-full rounded-lg bg-slate-800 px-3 py-2 text-white outline-none ring-1 ring-slate-700 focus:ring-indigo-500"
-            />
+            <div className="relative mt-1.5">
+              <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+              <input
+                aria-label="Password"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={8}
+                placeholder="至少 8 位字符"
+                className="w-full rounded-xl border border-stone-900/12 bg-[#FAF8F4]/70 py-2.5 pl-9 pr-3 text-sm text-[#1C1917] outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white focus:ring-2 focus:ring-[#A64B2A]/15"
+              />
+            </div>
           </label>
 
-          {error && <p className="text-sm text-rose-400">{error}</p>}
+          {error && (
+            <div className="popover-surface flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
 
           <button
             type="submit"
             disabled={busy}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            className="pressable mt-1 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#1C1917] px-4 py-2.5 text-sm font-medium text-[#FAF8F4] shadow-sm hover:bg-[#2E2925] disabled:opacity-60"
           >
-            {busy ? '处理中...' : tab === 'bootstrap' ? '初始化管理员' : tab === 'register' ? '注册并登录' : '登录'}
+            {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>
+              {busy
+                ? '正在验证…'
+                : tab === 'bootstrap'
+                  ? '初始化管理员'
+                  : tab === 'register'
+                    ? '注册并登录'
+                    : '登录'}
+            </span>
           </button>
         </form>
       </div>
