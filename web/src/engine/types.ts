@@ -10,7 +10,7 @@ export interface ReaderSettings {
   fontFamily?: 'serif' | 'sans' | 'publisher';
   pageWidth?: 'narrow' | 'medium' | 'wide';
   columns?: 'auto' | 1 | 2;
-  pageAnimation?: 'slide' | 'fade' | 'none';
+  pageAnimation?: 'flip' | 'slide' | 'fade' | 'none';
 }
 
 export interface TocEntry {

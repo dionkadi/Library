@@ -1,13 +1,18 @@
-use super::{validate_key, ObjectMeta, PresignedUrl, Storage};
+use super::{validate_key, ObjectMeta, PresignedUrl, Storage, StreamedObject};
 use crate::db::now_ms;
 use crate::error::AppError;
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
+use http_range_header::parse_range_header;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio_util::io::ReaderStream;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -148,6 +153,48 @@ impl Storage for LocalDiskStorage {
             .await
             .map_err(|e| AppError::Internal(format!("copy object failed: {e}")))?;
         Ok(())
+    }
+
+    async fn open_stream(&self, key: &str, range: Option<&str>) -> Result<StreamedObject, AppError> {
+        let path = self.object_path(key)?;
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| AppError::NotFound("object not found".into()))?;
+        let file_len = file
+            .metadata()
+            .await
+            .map_err(|e| AppError::Internal(format!("metadata: {e}")))?
+            .len();
+
+        if let Some(range_val) = range {
+            let parsed = parse_range_header(range_val)
+                .map_err(|_| AppError::BadRequest("invalid Range header".into()))?;
+            let ranges = parsed
+                .validate(file_len)
+                .map_err(|_| AppError::BadRequest("range not satisfiable".into()))?;
+            let r = &ranges[0];
+            let start = *r.start();
+            let end = *r.end();
+            let len = end - start + 1;
+            file.seek(SeekFrom::Start(start))
+                .await
+                .map_err(|e| AppError::Internal(format!("seek: {e}")))?;
+            let body = Body::from_stream(ReaderStream::with_capacity(file.take(len), 64 * 1024));
+            return Ok(StreamedObject {
+                body,
+                status: StatusCode::PARTIAL_CONTENT,
+                content_length: Some(len),
+                content_range: Some(format!("bytes {start}-{end}/{file_len}")),
+            });
+        }
+
+        let body = Body::from_stream(ReaderStream::with_capacity(file, 64 * 1024));
+        Ok(StreamedObject {
+            body,
+            status: StatusCode::OK,
+            content_length: Some(file_len),
+            content_range: None,
+        })
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {

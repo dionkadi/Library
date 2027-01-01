@@ -204,8 +204,8 @@ export class EpubReaderAdapter implements ReaderEngine {
   }
 
   private playPageTransition(dir: 1 | -1) {
-    const mode = this.settings?.pageAnimation ?? 'slide';
-    if (mode === 'none' || prefersReducedMotion()) return;
+    const mode = this.settings?.pageAnimation ?? 'flip';
+    if (mode === 'none' || mode === 'flip' || prefersReducedMotion()) return;
     if (!this.mountTo || typeof this.mountTo.animate !== 'function') return;
 
     this.activePageAnim?.cancel();
@@ -351,7 +351,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
   async next(): Promise<void> {
     if (!this.view) return;
-    const mode = this.settings?.pageAnimation ?? 'slide';
+    const mode = this.settings?.pageAnimation ?? 'flip';
     this.lastTurnDirection = 1;
     await this.view.next();
     if (mode === 'fade') {
@@ -361,7 +361,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
   async prev(): Promise<void> {
     if (!this.view) return;
-    const mode = this.settings?.pageAnimation ?? 'slide';
+    const mode = this.settings?.pageAnimation ?? 'flip';
     this.lastTurnDirection = -1;
     await this.view.prev();
     if (mode === 'fade') {
@@ -387,14 +387,15 @@ export class EpubReaderAdapter implements ReaderEngine {
       }
     };
 
-    const animMode = settings.pageAnimation ?? 'slide';
+    const animMode = settings.pageAnimation ?? 'flip';
     if (animMode === 'slide' && !prefersReducedMotion()) {
       if (!renderer.hasAttribute('animated')) renderer.setAttribute('animated', '');
     } else if (renderer.hasAttribute('animated')) {
       renderer.removeAttribute('animated');
     }
 
-    const colSetting = settings.columns ?? 'auto';
+    const isNarrowMobile = typeof window !== 'undefined' && window.innerWidth < 640;
+    const colSetting = isNarrowMobile ? 1 : (settings.columns ?? 'auto');
     const maxCols = colSetting === 1 ? '1' : '2';
     const widthPx =
       colSetting === 1
@@ -420,9 +421,12 @@ export class EpubReaderAdapter implements ReaderEngine {
     setAttrIfChanged('max-column-count', maxCols);
     setAttrIfChanged('max-inline-size', widthPx);
     setAttrIfChanged('max-block-size', '920px');
-    setAttrIfChanged('gap', colSetting === 1 ? '6%' : '8%');
-    // Generous vertical margin (68px > 48px floating top/bottom chrome) prevents any line clipping
-    setAttrIfChanged('margin', settings.flow === 'scrolled' ? '72px' : '68px');
+    setAttrIfChanged('gap', isNarrowMobile ? '4%' : colSetting === 1 ? '6%' : '8%');
+    // Generous vertical margin (68px desktop / 56px mobile) prevents line clipping under floating bars
+    setAttrIfChanged(
+      'margin',
+      settings.flow === 'scrolled' ? '72px' : isNarrowMobile ? '56px' : '68px',
+    );
 
     // Setting `--theme-bg-color` on `:root` tells foliate-paginator's `#replaceBackground`
     // to paint the full-bleed viewport gutter in `theme.bg`, eliminating white sidebars.

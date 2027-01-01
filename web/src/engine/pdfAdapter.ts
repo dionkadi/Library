@@ -36,7 +36,8 @@ export class PdfReaderAdapter implements ReaderEngine {
   private currentPage = 1;
   private pageCount = 0;
   private scale = 1.25;
-  private pageAnimation: 'slide' | 'fade' | 'none' = 'slide';
+  private pageAnimation: 'flip' | 'slide' | 'fade' | 'none' = 'flip';
+  private userAdjustedScale = false;
   private activePageAnim: Animation | null = null;
   private annotations: PdfAnnotationInput[] = [];
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
@@ -169,7 +170,7 @@ export class PdfReaderAdapter implements ReaderEngine {
   }
 
   private playPageTransition(dir: 1 | -1 | 0) {
-    if (dir === 0 || this.pageAnimation === 'none' || prefersReducedMotion()) return;
+    if (dir === 0 || this.pageAnimation === 'none' || this.pageAnimation === 'flip' || prefersReducedMotion()) return;
     if (typeof this.pageEl.animate !== 'function') return;
     this.activePageAnim?.cancel();
 
@@ -204,7 +205,13 @@ export class PdfReaderAdapter implements ReaderEngine {
     const page = await this.pdf.getPage(pageNumber);
     if (generation !== this.renderGeneration) return;
 
-    const viewport = page.getViewport({ scale: this.scale });
+    const baseViewport = page.getViewport({ scale: 1 });
+    // Auto-fit narrow mobile screens cleanly unless user manually zoomed
+    let effectiveScale = this.scale;
+    if (!this.userAdjustedScale && typeof window !== 'undefined' && window.innerWidth < 768 && baseViewport.width > 0) {
+      effectiveScale = Math.min(this.scale, Math.max(0.5, (window.innerWidth - 24) / baseViewport.width));
+    }
+    const viewport = page.getViewport({ scale: effectiveScale });
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     this.pageEl.style.width = `${viewport.width}px`;
@@ -377,9 +384,10 @@ export class PdfReaderAdapter implements ReaderEngine {
   }
 
   applySettings(settings: ReaderSettings): void {
-    this.pageAnimation = settings.pageAnimation ?? 'slide';
+    this.pageAnimation = settings.pageAnimation ?? 'flip';
     const nextScale = Math.max(0.75, settings.fontSize / 14);
     if (Math.abs(nextScale - this.scale) < 0.001) return;
+    this.userAdjustedScale = true;
     this.scale = nextScale;
     if (this.pdf) {
       void this.renderPage(this.currentPage, 0);

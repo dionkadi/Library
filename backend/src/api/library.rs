@@ -3,8 +3,8 @@ use crate::error::AppError;
 use crate::library::service::{LibraryService, UploadInitInput};
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -45,6 +45,7 @@ pub fn library_router(state: Arc<LibraryApiState>) -> Router {
         .route("/api/books/upload-init", post(handle_upload_init))
         .route("/api/books/{file_id}/upload-complete", post(handle_upload_complete))
         .route("/api/books/{book_id}/file-url", get(handle_file_url))
+        .route("/api/books/{book_id}/file", get(handle_stream_file))
         .route("/api/books/{book_id}/cover", get(handle_cover))
         .route("/api/books/{book_id}/retry-parse", post(handle_retry_parse))
         .route("/api/books/{book_id}", delete(handle_delete_book).patch(handle_update_book))
@@ -100,6 +101,37 @@ async fn handle_file_url(
 ) -> Result<Json<crate::storage::PresignedUrl>, AppError> {
     let user = extract_bearer_user(&headers, &st.jwt_secret)?;
     Ok(Json(st.library.get_file_url(&user.user_id, &book_id).await?))
+}
+
+async fn handle_stream_file(
+    State(st): State<Arc<LibraryApiState>>,
+    headers: HeaderMap,
+    Path(book_id): Path<String>,
+) -> Result<Response, AppError> {
+    let user = extract_bearer_user(&headers, &st.jwt_secret)?;
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (content_type, streamed) = st
+        .library
+        .stream_book_file(&user.user_id, &book_id, range)
+        .await?;
+
+    let mut resp = Response::builder()
+        .status(streamed.status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
+
+    if let Some(len) = streamed.content_length {
+        resp = resp.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    if let Some(cr) = streamed.content_range {
+        if let Ok(val) = HeaderValue::from_str(&cr) {
+            resp = resp.header(header::CONTENT_RANGE, val);
+        }
+    }
+
+    resp.body(streamed.body)
+        .map_err(|e| AppError::Internal(format!("build stream response: {e}")))
 }
 
 async fn handle_cover(

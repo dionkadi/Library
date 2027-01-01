@@ -18,6 +18,7 @@ import { apiClient, apiFetchBlob } from '../../api/client';
 import { opfsCache } from '../../sync/opfs';
 import { UploadModal } from '../upload/UploadModal';
 import { loadCoverUrl, peekCoverUrl } from './coverCache';
+import { downloadBookBlobWithFallback } from '../reader/bookLoader';
 import { toast } from '../../components/Toast';
 
 const STATUS_LABELS: Record<string, string> = {
@@ -193,10 +194,7 @@ export function BookshelfPage({ onSync }: { onSync?: () => void }) {
     } else if (nextPinned) {
       try {
         toast('正在缓存电子书到离线空间…');
-        const signed = await apiClient.request<{ url: string }>(`/api/books/${book.book_id}/file-url`);
-        const res = await fetch(signed.url);
-        if (!res.ok) throw new Error('下载失败');
-        const blob = await res.blob();
+        const blob = await downloadBookBlobWithFallback(book.book_id);
         await opfsCache.put(book.book_id, book.format, blob, true);
         toast('已缓存并固定至离线书架', 'success');
       } catch {

@@ -4,6 +4,8 @@ pub mod r2;
 use crate::config::StorageBackendConfig;
 use crate::error::AppError;
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::StatusCode;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +20,13 @@ pub struct PresignedUrl {
 #[derive(Debug, Clone)]
 pub struct ObjectMeta {
     pub size_bytes: u64,
+}
+
+pub struct StreamedObject {
+    pub body: Body,
+    pub status: StatusCode,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
 }
 
 #[async_trait]
@@ -40,6 +49,7 @@ pub trait Storage: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, AppError>;
     async fn put_bytes(&self, key: &str, data: Vec<u8>, content_type: &str) -> Result<(), AppError>;
     async fn download_to_file(&self, key: &str, dest: &Path) -> Result<(), AppError>;
+    async fn open_stream(&self, key: &str, range: Option<&str>) -> Result<StreamedObject, AppError>;
     async fn delete(&self, key: &str) -> Result<(), AppError>;
 }
 

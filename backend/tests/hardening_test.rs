@@ -249,3 +249,103 @@ fn compression_predicate_skips_partial_and_binary_book_types() {
         .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     assert!(pred.should_compress(&json));
 }
+
+#[tokio::test]
+async fn authenticated_book_file_endpoint_streams_full_and_range() {
+    use personal_library::api::library::{library_router, LibraryApiState};
+
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        "http://test.local".into(),
+        "secret-key-32-bytes-long-for-tests".into(),
+    ));
+    let jwt_secret = "jwt-secret-key-with-at-least-32-chars".to_string();
+    let auth = AuthService::new(pools.clone(), jwt_secret.clone(), Some("boot".into()));
+    let admin = auth
+        .bootstrap_admin("boot", "admin", "a@e.com", "Password123!")
+        .await
+        .unwrap();
+    let login = auth
+        .login("admin", "Password123!", "dev-1", "iPhone Safari")
+        .await
+        .unwrap();
+
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage.clone()));
+    let lib = Arc::new(LibraryService::new(
+        pools.clone(),
+        storage.clone(),
+        jobs.clone(),
+        200 * 1024 * 1024,
+        500 * 1024 * 1024,
+    ));
+
+    let epub = make_epub_bytes("Mobile Stream Test");
+    let sha = hex::encode(Sha256::digest(&epub));
+    let init = lib
+        .upload_init(
+            &admin.id,
+            UploadInitInput {
+                sha256: sha.clone(),
+                format: "epub".into(),
+                size_bytes: epub.len() as u64,
+                filename: "mobile.epub".into(),
+                has_client_cover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let key = format!("books/{}/{}.epub", &sha[..2], sha);
+    storage
+        .put_bytes(&key, epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    let book_id = lib
+        .upload_complete(&admin.id, &init.file_id, "mobile.epub")
+        .await
+        .unwrap();
+
+    let app = library_router(Arc::new(LibraryApiState {
+        library: lib,
+        jwt_secret,
+    }));
+
+    // 1. Full GET
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", login.access_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/epub+zip"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &epub[..]);
+
+    // 2. Range GET
+    let range_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", login.access_token))
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let partial = range_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&partial[..], &epub[..16]);
+}

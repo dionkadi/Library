@@ -1,7 +1,9 @@
-use super::{validate_key, ObjectMeta, PresignedUrl, Storage};
+use super::{validate_key, ObjectMeta, PresignedUrl, Storage, StreamedObject};
 use crate::db::now_ms;
 use crate::error::AppError;
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::StatusCode;
 use futures_util::StreamExt;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use std::path::Path;
@@ -140,6 +142,43 @@ impl Storage for R2Storage {
             .await
             .map_err(|e| AppError::Internal(format!("flush temp file: {e}")))?;
         Ok(())
+    }
+
+    async fn open_stream(&self, key: &str, range: Option<&str>) -> Result<StreamedObject, AppError> {
+        validate_key(key)?;
+        let url = self.bucket.get_object(Some(&self.credentials), key).sign(Duration::from_secs(300));
+        let mut req = self.http.get(url);
+        if let Some(r) = range {
+            req = req.header(reqwest::header::RANGE, r);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(format!("R2 stream get failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::NotFound("object not found".into()));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Internal(format!("R2 stream status {}", resp.status())));
+        }
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body = Body::from_stream(resp.bytes_stream());
+        Ok(StreamedObject {
+            body,
+            status,
+            content_length,
+            content_range,
+        })
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {

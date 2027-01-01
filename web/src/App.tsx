@@ -104,7 +104,10 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
   return (
     <div className="min-h-screen bg-[#FAF8F4] text-[#1C1917]">
       {!isReaderRoute && (
-        <header className="sticky top-0 z-30 border-b border-stone-900/[0.07] bg-[#FAF8F4]/85 backdrop-blur-md">
+        <header
+          className="sticky top-0 z-30 border-b border-stone-900/[0.07] bg-[#FAF8F4]/85 backdrop-blur-md"
+          style={{ paddingTop: 'env(safe-area-inset-top)' }}
+        >
           <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
             <div className="flex items-center gap-6">
               <Link

@@ -1,7 +1,7 @@
 use crate::db::{bump_book_sync_versions, new_id, now_ms, DbPools};
 use crate::error::AppError;
 use crate::jobs::JobRunner;
-use crate::storage::{PresignedUrl, Storage};
+use crate::storage::{PresignedUrl, Storage, StreamedObject};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -256,6 +256,33 @@ impl LibraryService {
         self.storage
             .presign_get(&storage_key, Duration::from_secs(900), None)
             .await
+    }
+
+    pub async fn stream_book_file(
+        &self,
+        user_id: &str,
+        book_id: &str,
+        range: Option<&str>,
+    ) -> Result<(&'static str, StreamedObject), AppError> {
+        let (storage_key, format): (String, String) = sqlx::query_as(
+            "SELECT bf.storage_key, bf.format FROM user_books ub
+             JOIN books b ON b.id = ub.book_id
+             JOIN book_files bf ON bf.id = b.file_id
+             WHERE ub.user_id = ?1 AND ub.book_id = ?2 AND ub.deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(book_id)
+        .fetch_optional(&self.pools.read)
+        .await?
+        .ok_or_else(|| AppError::NotFound("book not in user library".into()))?;
+
+        let content_type = if format == "pdf" {
+            "application/pdf"
+        } else {
+            "application/epub+zip"
+        };
+        let streamed = self.storage.open_stream(&storage_key, range).await?;
+        Ok((content_type, streamed))
     }
 
     pub async fn get_cover_bytes(&self, user_id: &str, book_id: &str) -> Result<Vec<u8>, AppError> {
