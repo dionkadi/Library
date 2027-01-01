@@ -1,0 +1,38 @@
+export type Anchor =
+  | { type: 'epub-cfi'; cfi: string; percentage: number }
+  | { type: 'pdf-rect'; page: number; rects: [number, number, number, number][] };
+
+export interface ReaderSettings {
+  flow: 'paginated' | 'scrolled';
+  theme: 'light' | 'sepia' | 'dark' | 'oled';
+  fontSize: number;
+  lineHeight: number;
+}
+
+export interface ReaderSelectionEvent {
+  quote: string;
+  prefix: string;
+  suffix: string;
+  anchor: Anchor;
+  screenRect: { x: number; y: number; width: number; height: number };
+}
+
+export interface ReaderAction {
+  id: string;
+  label: string;
+  icon: string;
+  placement: 'selection-popover' | 'side-panel';
+  onTrigger: (ctx: { bookId: string; quote: string; anchor: Anchor }) => void;
+}
+
+export interface ReaderEngine {
+  open(source: File | string, initialAnchor?: Anchor | null): Promise<void>;
+  goTo(anchor: Anchor): Promise<void>;
+  next(): Promise<void>;
+  prev(): Promise<void>;
+  applySettings(settings: ReaderSettings): void;
+  renderAnnotations(annotations: Array<{ id: string; anchor: Anchor; color: string; quote: string; prefix: string; suffix: string }>): void;
+  onRelocate(cb: (anchor: Anchor, percentage: number) => void): void;
+  onSelect(cb: (ev: ReaderSelectionEvent) => void): void;
+  destroy(): void;
+}
