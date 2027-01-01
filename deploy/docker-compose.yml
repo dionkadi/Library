@@ -1,8 +1,19 @@
-# Before first start on the host, make sure ./data is owned by uid/gid 1000:
-#   mkdir -p data && sudo chown -R 1000:1000 data
+# Before first start on the host:
+#   1. Copy .env.example to .env and fill in the required values:
+#        cp deploy/.env.example deploy/.env
+#   2. Prepare the data directory (owned by uid/gid 1000, matching appuser/litestream):
+#        mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
+#   3. Start: cd deploy && docker compose up -d
+name: personal-library
+
 services:
   library:
-    image: ghcr.io/${GHCR_OWNER}/personal-library:latest
+    image: ghcr.io/${GHCR_OWNER:?Set GHCR_OWNER in deploy/.env (see deploy/.env.example)}/personal-library:latest
+    # Local fallback: if the GHCR image is not published/reachable, `docker compose up`
+    # builds it from the repository root instead of failing the pull.
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: personal-library
     restart: unless-stopped
     user: "1000:1000"
@@ -10,14 +21,14 @@ services:
     environment:
       - BIND_ADDR=0.0.0.0:8080
       - DATABASE_PATH=/data/library.db
-      - JWT_SECRET=${JWT_SECRET}
+      - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in deploy/.env}
       - BOOTSTRAP_TOKEN=${BOOTSTRAP_TOKEN:-}
       - COOKIE_SECURE=true
       - STORAGE_BACKEND=r2
-      - R2_ENDPOINT=${R2_ENDPOINT}
-      - R2_BUCKET=${R2_BUCKET}
-      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
-      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - R2_ENDPOINT=${R2_ENDPOINT:?Set R2_ENDPOINT in deploy/.env}
+      - R2_BUCKET=${R2_BUCKET:?Set R2_BUCKET in deploy/.env}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:?Set R2_ACCESS_KEY_ID in deploy/.env}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:?Set R2_SECRET_ACCESS_KEY in deploy/.env}
     volumes:
       - ./data:/data
     logging:
@@ -35,7 +46,7 @@ services:
     mem_limit: 128m
     command: tunnel --no-autoupdate run
     environment:
-      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN}
+      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN in deploy/.env}
     logging:
       driver: json-file
       options:
@@ -55,10 +66,10 @@ services:
       - ./data:/data
       - ./litestream.yml:/etc/litestream.yml:ro
     environment:
-      - BACKUP_R2_BUCKET=${BACKUP_R2_BUCKET}
-      - R2_ENDPOINT=${R2_ENDPOINT}
-      - LITESTREAM_ACCESS_KEY_ID=${BACKUP_R2_ACCESS_KEY_ID}
-      - LITESTREAM_SECRET_ACCESS_KEY=${BACKUP_R2_SECRET_ACCESS_KEY}
+      - BACKUP_R2_BUCKET=${BACKUP_R2_BUCKET:?Set BACKUP_R2_BUCKET in deploy/.env}
+      - R2_ENDPOINT=${R2_ENDPOINT:?Set R2_ENDPOINT in deploy/.env}
+      - LITESTREAM_ACCESS_KEY_ID=${BACKUP_R2_ACCESS_KEY_ID:?Set BACKUP_R2_ACCESS_KEY_ID in deploy/.env}
+      - LITESTREAM_SECRET_ACCESS_KEY=${BACKUP_R2_SECRET_ACCESS_KEY:?Set BACKUP_R2_SECRET_ACCESS_KEY in deploy/.env}
     logging:
       driver: json-file
       options:

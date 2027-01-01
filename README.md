@@ -80,6 +80,22 @@ books/
    - R2 备份桶（独立私有）：由 `litestream` 实时同步 SQLite WAL 日志。
 4. **宿主机建议**：开启 2 GB ZRAM 或 Swap，配置 Docker 日志轮转（`max-size: 10m`, `max-file: 3`）。
 
+### Docker Compose 启动步骤
+
+```bash
+# 1. 准备环境变量文件（deploy/.env 已被 .gitignore 忽略）
+cp deploy/.env.example deploy/.env
+#    编辑 deploy/.env，至少填写 GHCR_OWNER、JWT_SECRET、R2_*、BACKUP_R2_*、CF_TUNNEL_TOKEN
+
+# 2. 准备数据目录（uid/gid 1000，与容器内 appuser / litestream 一致）
+mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
+
+# 3. 启动（若 GHCR 尚无镜像，会自动使用 deploy/Dockerfile 在本地构建）
+cd deploy && docker compose up -d
+```
+
+> 注意：`deploy/docker-compose.yml` 中所有必需变量均使用 `${VAR:?提示}` 语法，未配置时 Compose 会直接给出明确报错，而不会拼出 `ghcr.io//...` 之类的非法镜像名。
+
 ---
 
 ## 当前状态
