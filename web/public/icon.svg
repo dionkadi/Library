@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Personal Library">
+  <rect width="512" height="512" rx="112" fill="#1C1917" />
+  <!-- Open book glyph (sized inside the maskable safe zone) -->
+  <path d="M256 186 C220 162 170 154 128 162 L128 344 C170 336 220 344 256 368 Z" fill="#FAF8F4" />
+  <path d="M256 186 C292 162 342 154 384 162 L384 344 C342 336 292 344 256 368 Z" fill="#FAF8F4" />
+  <path d="M256 186 L256 368" stroke="#1C1917" stroke-width="10" stroke-linecap="round" />
+  <!-- Bookmark ribbon accent -->
+  <path d="M300 165 L336 161 L336 248 L318 232 L300 248 Z" fill="#A64B2A" />
+</svg>

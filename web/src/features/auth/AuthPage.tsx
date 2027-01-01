@@ -123,7 +123,11 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
               <div className="relative mt-1.5">
                 <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                 <input
-                  aria-label="Username"
+                  aria-label="用户名或邮箱"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  enterKeyHint="go"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   required
@@ -136,11 +140,16 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
 
           {tab === 'bootstrap' && (
             <label className="block text-xs font-medium text-stone-700">
-              Bootstrap Token
+              Bootstrap 初始化令牌
               <div className="relative mt-1.5">
                 <Sparkles className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                 <input
-                  aria-label="Bootstrap Token"
+                  aria-label="Bootstrap 初始化令牌"
+                  type="password"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={bootstrapToken}
                   onChange={(e) => setBootstrapToken(e.target.value)}
                   required
@@ -157,7 +166,11 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
               <div className="relative mt-1.5">
                 <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                 <input
-                  aria-label="Invite Code"
+                  aria-label="邀请码"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value)}
                   required
@@ -175,7 +188,10 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
                 <div className="relative mt-1.5">
                   <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                   <input
-                    aria-label="Username"
+                    aria-label="用户名"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     required
@@ -185,12 +201,16 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
                 </div>
               </label>
               <label className="block text-xs font-medium text-stone-700">
-                Email
+                邮箱
                 <div className="relative mt-1.5">
                   <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                   <input
-                    aria-label="Email"
+                    aria-label="邮箱"
                     type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
@@ -207,8 +227,12 @@ export function AuthPage({ onAuthenticated }: { onAuthenticated: (user: AuthSess
             <div className="relative mt-1.5">
               <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
               <input
-                aria-label="Password"
+                aria-label="密码"
                 type="password"
+                autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
+                autoCapitalize="none"
+                autoCorrect="off"
+                enterKeyHint="go"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required

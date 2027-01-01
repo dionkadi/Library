@@ -15,6 +15,15 @@ export default defineConfig({
         display: 'standalone',
         theme_color: '#FAF8F4',
         background_color: '#FAF8F4',
+        icons: [
+          { src: '/pwa-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: '/pwa-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: '/pwa-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        ],
+        shortcuts: [
+          { name: '继续阅读', url: '/' },
+          { name: '笔记中心', url: '/notes' },
+        ],
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff2,mjs}'],

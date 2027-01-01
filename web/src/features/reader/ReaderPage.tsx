@@ -35,6 +35,7 @@ import { THEME_STYLES } from './readerThemes';
 import { flushPendingProgress, shouldShowRemoteSyncBanner } from './readerLifecycle';
 import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
+import { useWakeLock } from './useWakeLock';
 import { PageFlipOverlay, type PageFlipHandle } from './PageFlipOverlay';
 import { HoldActionButton } from '../../components/HoldActionButton';
 import { toast } from '../../components/Toast';
@@ -64,6 +65,7 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   pageWidth: 'medium',
   columns: 'auto',
   pageAnimation: 'flip',
+  keepAwake: false,
 };
 
 function isCoarsePointerDevice(): boolean {
@@ -157,6 +159,8 @@ export function ReaderPage({
   );
   const [markingFinished, setMarkingFinished] = useState(false);
 
+  useWakeLock(Boolean(settings.keepAwake));
+
   const liveBook = useLiveQuery(
     () => (bookId ? localDb.userBooks.get(bookId) : undefined),
     [bookId],
@@ -176,14 +180,20 @@ export function ReaderPage({
     }
   }, [liveBook]);
 
-  // Sync browser status bar theme-color with active reader theme on mobile Safari / Chrome
+  // Sync browser status bar theme-color with active reader theme on mobile Safari / Chrome.
+  // Both media-scoped tags are updated so either color scheme picks up the active reader theme.
   useEffect(() => {
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (!meta) return;
-    const prev = meta.content;
-    meta.content = THEME_STYLES[settings.theme].bg;
+    const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
+    if (metas.length === 0) return;
+    const prev = metas.map((meta) => meta.content);
+    const nextColor = THEME_STYLES[settings.theme].bg;
+    for (const meta of metas) {
+      meta.content = nextColor;
+    }
     return () => {
-      meta.content = prev || '#FAF8F4';
+      metas.forEach((meta, i) => {
+        meta.content = prev[i] || '#FAF8F4';
+      });
     };
   }, [settings.theme]);
 
@@ -1028,6 +1038,31 @@ export function ReaderPage({
           })}
         </div>
       </div>
+
+      {/* Keep Screen Awake Toggle */}
+      <div className="mt-3 flex items-center justify-between">
+        <span className="text-xs" style={{ color: theme.muted }}>阅读时屏幕常亮</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={Boolean(settings.keepAwake)}
+          aria-label="阅读时屏幕常亮"
+          onClick={() => updateSettings({ keepAwake: !settings.keepAwake })}
+          className="pressable relative h-6 w-11 rounded-full border"
+          style={{
+            backgroundColor: settings.keepAwake ? '#A64B2A' : theme.panelSurface,
+            borderColor: settings.keepAwake ? '#A64B2A' : theme.panelBorder,
+          }}
+        >
+          <span
+            className="absolute top-0.5 h-[18px] w-[18px] rounded-full bg-white shadow-sm"
+            style={{
+              left: settings.keepAwake ? 'calc(100% - 20px)' : '2px',
+              transition: 'left 160ms var(--ease-out)',
+            }}
+          />
+        </button>
+      </div>
     </>
   );
 
@@ -1484,7 +1519,7 @@ export function ReaderPage({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-2.5">
+            <div className="drawer-scroll flex-1 overflow-y-auto p-2.5">
               {toc.length === 0 ? (
                 <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>本书未包含章节目录。</p>
               ) : (
@@ -1565,7 +1600,7 @@ export function ReaderPage({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            <div className="drawer-scroll flex-1 space-y-3 overflow-y-auto p-4">
               {bookNotes.length === 0 ? (
                 <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>
                   在正文中选中任意文字即可高亮或记笔记。

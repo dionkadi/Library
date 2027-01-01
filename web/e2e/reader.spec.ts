@@ -111,8 +111,8 @@ async function ensureBootstrappedAndUploaded(page: Page) {
   const isShelf = await page.getByTestId('bookshelf-root').isVisible().catch(() => false);
   if (!isShelf) {
     await page.getByTestId('login-tab').click();
-    await page.getByLabel('Username').fill('owner');
-    await page.getByLabel('Password').fill('OwnerPass123!');
+    await page.getByLabel('用户名').fill('owner');
+    await page.getByLabel('密码').fill('OwnerPass123!');
     await page.locator('form button[type="submit"]').click();
 
     const loggedIn = await page
@@ -123,10 +123,10 @@ async function ensureBootstrappedAndUploaded(page: Page) {
 
     if (!loggedIn) {
       await page.getByTestId('bootstrap-tab').click();
-      await page.getByLabel('Bootstrap Token').fill('e2e-boot-token');
-      await page.getByLabel('Username').fill('owner');
-      await page.getByLabel('Email').fill('owner@example.com');
-      await page.getByLabel('Password').fill('OwnerPass123!');
+      await page.getByLabel('Bootstrap 初始化令牌').fill('e2e-boot-token');
+      await page.getByLabel('用户名').fill('owner');
+      await page.getByLabel('邮箱').fill('owner@example.com');
+      await page.getByLabel('密码').fill('OwnerPass123!');
       await page.locator('form button[type="submit"]').click();
       await expect(page.getByTestId('bookshelf-root')).toBeVisible({ timeout: 10_000 });
     }

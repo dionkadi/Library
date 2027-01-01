@@ -25,6 +25,11 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
 body {
   font-family: var(--font-sans);
   background-color: var(--surface-canvas);
@@ -39,6 +44,29 @@ body {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Native-feeling touch controls without blocking prose selection */
+button,
+a,
+[role="button"] {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+[contenteditable=""],
+p a,
+li a,
+blockquote a,
+.textLayer,
+.textLayer a {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 /* Tactile Pressable Control */
@@ -145,6 +173,7 @@ body {
 /* Slide-Over Drawers (iOS drawer curve, right and left variants) */
 .drawer-surface {
   transform: translateX(0);
+  overscroll-behavior: contain;
   transition: transform 320ms var(--ease-drawer);
   @starting-style {
     transform: translateX(100%);
@@ -153,10 +182,16 @@ body {
 
 .drawer-surface-left {
   transform: translateX(0);
+  overscroll-behavior: contain;
   transition: transform 320ms var(--ease-drawer);
   @starting-style {
     transform: translateX(-100%);
   }
+}
+
+/* Scrollable drawer/sheet content should not chain scroll to the page behind */
+.drawer-scroll {
+  overscroll-behavior: contain;
 }
 
 /* Desktop Fine-Pointer Edge Page-Turn Rails */
@@ -280,6 +315,7 @@ body {
 /* Mobile Bottom Sheet (iOS drawer curve) */
 .sheet-surface {
   transform: translateY(0);
+  overscroll-behavior: contain;
   transition: transform 320ms var(--ease-drawer);
   @starting-style {
     transform: translateY(100%);

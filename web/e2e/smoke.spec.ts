@@ -16,8 +16,8 @@ test.describe('Personal Library Multi-Device Sync Smoke', () => {
 
       if (!(await pageA.getByTestId('bookshelf-root').isVisible().catch(() => false))) {
         await pageA.getByTestId('login-tab').click();
-        await pageA.getByLabel('Username').fill('owner');
-        await pageA.getByLabel('Password').fill('OwnerPass123!');
+        await pageA.getByLabel('用户名').fill('owner');
+        await pageA.getByLabel('密码').fill('OwnerPass123!');
         await pageA.locator('form button[type="submit"]').click();
 
         const loggedIn = await pageA
@@ -28,10 +28,10 @@ test.describe('Personal Library Multi-Device Sync Smoke', () => {
 
         if (!loggedIn) {
           await pageA.getByTestId('bootstrap-tab').click();
-          await pageA.getByLabel('Bootstrap Token').fill('e2e-boot-token');
-          await pageA.getByLabel('Username').fill('owner');
-          await pageA.getByLabel('Email').fill('owner@example.com');
-          await pageA.getByLabel('Password').fill('OwnerPass123!');
+          await pageA.getByLabel('Bootstrap 初始化令牌').fill('e2e-boot-token');
+          await pageA.getByLabel('用户名').fill('owner');
+          await pageA.getByLabel('邮箱').fill('owner@example.com');
+          await pageA.getByLabel('密码').fill('OwnerPass123!');
           await pageA.locator('form button[type="submit"]').click();
           await expect(pageA.getByTestId('bookshelf-root')).toBeVisible({ timeout: 10_000 });
         }
@@ -72,8 +72,8 @@ test.describe('Personal Library Multi-Device Sync Smoke', () => {
     try {
       await pageB.goto('/');
       await pageB.getByTestId('login-tab').click();
-      await pageB.getByLabel('Username').fill('owner');
-      await pageB.getByLabel('Password').fill('OwnerPass123!');
+      await pageB.getByLabel('用户名').fill('owner');
+      await pageB.getByLabel('密码').fill('OwnerPass123!');
       await pageB.locator('form button[type="submit"]').click();
       await expect(pageB.getByTestId('bookshelf-root')).toBeVisible({ timeout: 10_000 });
 

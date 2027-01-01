@@ -11,6 +11,7 @@ export interface ReaderSettings {
   pageWidth?: 'narrow' | 'medium' | 'wide';
   columns?: 'auto' | 1 | 2;
   pageAnimation?: 'flip' | 'slide' | 'fade' | 'none';
+  keepAwake?: boolean;
 }
 
 export interface TocEntry {
