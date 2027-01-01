@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -24,15 +24,23 @@ import { PdfReaderAdapter } from '../../engine/pdfAdapter';
 import { themeHighlightColor } from '../../engine/colors';
 import type {
   Anchor,
+  AnnotationScreenRect,
   ReaderEngine,
   ReaderSelectionEvent,
   ReaderSettings,
   TocEntry,
 } from '../../engine/types';
 import { SelectionPopover } from './SelectionPopover';
+import { HighlightEditPopover } from './HighlightEditPopover';
 import { SyncBanner } from './SyncBanner';
 import { THEME_STYLES } from './readerThemes';
 import { flushPendingProgress, shouldShowRemoteSyncBanner } from './readerLifecycle';
+import {
+  createProgressSuppressionState,
+  resolveInitialReaderTarget,
+  resumeProgressRecording,
+  shouldRecordRelocate,
+} from './readerNavigation';
 import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
 import { useWakeLock } from './useWakeLock';
@@ -94,6 +102,50 @@ interface LocalBookNote {
   prefix: string;
   suffix: string;
   noteMarkdown: string;
+  updatedAt: number;
+  tagsJson: string;
+  anchorValid: boolean;
+}
+
+function parseStoredAnchor(raw: string | null): Anchor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Anchor | null;
+    return parsed ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadLocalBookNotes(bookId: string): Promise<LocalBookNote[]> {
+  const rows = await localDb.annotations.where('book_id').equals(bookId).toArray();
+  return rows
+    .filter((a) => !a.deleted_at)
+    .map((a) => {
+      let anchor: Anchor = { type: 'epub-cfi', cfi: '', percentage: 0 };
+      let anchorValid = false;
+      try {
+        const parsed = JSON.parse(a.anchor_json) as Anchor | null;
+        if (parsed) {
+          anchor = parsed;
+          anchorValid = true;
+        }
+      } catch {
+        // keep safe default
+      }
+      return {
+        id: a.id,
+        anchor,
+        color: a.color,
+        quote: a.quote_text,
+        prefix: a.context_prefix,
+        suffix: a.context_suffix,
+        noteMarkdown: a.note_markdown,
+        updatedAt: a.updated_at,
+        tagsJson: a.tags_json,
+        anchorValid,
+      };
+    });
 }
 
 export function ReaderPage({
@@ -104,11 +156,15 @@ export function ReaderPage({
   runSync: () => Promise<void>;
 }) {
   const { bookId } = useParams<{ bookId: string }>();
+  const [searchParams] = useSearchParams();
+  const noteIdParam = searchParams.get('note');
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | null>(null);
   const trackerRef = useRef<ReadingSessionTracker | null>(null);
   const progressTimerRef = useRef<number | null>(null);
   const progressDirtyRef = useRef(false);
+  const progressSuppressionRef = useRef(createProgressSuppressionState(false));
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const latestAnchorRef = useRef<Anchor | null>(null);
   const latestPercentRef = useRef(0);
   const deviceIdRef = useRef<string>('');
@@ -140,7 +196,15 @@ export function ReaderPage({
   const [toc, setToc] = useState<TocEntry[]>([]);
   const [progressPct, setProgressPct] = useState(0);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
-  const [returnSpot, setReturnSpot] = useState<{ anchor: Anchor; pct: number } | null>(null);
+  const [returnSpot, setReturnSpot] = useState<{
+    anchor: Anchor | null;
+    pct: number;
+    reason?: 'note-deep-link';
+  } | null>(null);
+  const [highlightEdit, setHighlightEdit] = useState<{
+    noteId: string;
+    rect: AnnotationScreenRect;
+  } | null>(null);
 
   const [chromeVisible, setChromeVisible] = useState(true);
   const [tocOpen, setTocOpen] = useState(false);
@@ -158,6 +222,9 @@ export function ReaderPage({
     bookId ? isFinishPromptDismissed(bookId) : false,
   );
   const [markingFinished, setMarkingFinished] = useState(false);
+  const editingNote = highlightEdit
+    ? bookNotes.find((n) => n.id === highlightEdit.noteId) ?? null
+    : null;
 
   useWakeLock(Boolean(settings.keepAwake));
 
@@ -169,6 +236,32 @@ export function ReaderPage({
   useEffect(() => {
     selectionRef.current = selection;
   }, [selection]);
+
+  /**
+   * Lift note-deep-link progress suppression on genuine user interaction/navigation.
+   * Until this runs, initial `open()` relocate events only update display state and
+   * never overwrite the user's saved progress refs/timer/outbox/keepalive.
+   */
+  const resumeProgressTracking = useCallback(() => {
+    progressSuppressionRef.current = resumeProgressRecording(progressSuppressionRef.current);
+  }, []);
+
+  // First pointer/touch/wheel on the reading surface lifts note-deep-link progress
+  // suppression. (EPUB iframe events are forwarded via adapter.onUserInteraction;
+  // keyboard interactions are handled in handleReaderKeyDown.)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const resume = () => resumeProgressTracking();
+    el.addEventListener('pointerdown', resume, { passive: true });
+    el.addEventListener('touchstart', resume, { passive: true });
+    el.addEventListener('wheel', resume, { passive: true });
+    return () => {
+      el.removeEventListener('pointerdown', resume);
+      el.removeEventListener('touchstart', resume);
+      el.removeEventListener('wheel', resume);
+    };
+  }, [resumeProgressTracking]);
 
   useEffect(() => {
     setFinishPromptDismissed(bookId ? isFinishPromptDismissed(bookId) : false);
@@ -198,6 +291,7 @@ export function ReaderPage({
   }, [settings.theme]);
 
   const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
+    setHighlightEdit(null);
     setSettings((prev) => {
       const next = { ...prev, ...patch };
       settingsRef.current = next;
@@ -212,6 +306,7 @@ export function ReaderPage({
   }, []);
 
   const triggerPageTurn = useCallback((dir: 1 | -1, opts?: { instant?: boolean }) => {
+    resumeProgressTracking();
     setSelection(null);
     selectionRef.current = null;
     engineRef.current?.clearSelection?.();
@@ -233,7 +328,7 @@ export function ReaderPage({
     } else {
       void engineRef.current?.prev();
     }
-  }, []);
+  }, [resumeProgressTracking]);
 
   const handleReaderKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -248,6 +343,7 @@ export function ReaderPage({
       ) {
         return;
       }
+      resumeProgressTracking();
 
       const isPaginated =
         settingsRef.current.flow === 'paginated' || bookFormatRef.current === 'pdf';
@@ -305,7 +401,7 @@ export function ReaderPage({
         engineRef.current?.clearSelection?.();
       }
     },
-    [triggerPageTurn, updateSettings],
+    [triggerPageTurn, updateSettings, resumeProgressTracking],
   );
 
   function rememberReturnSpot() {
@@ -324,6 +420,12 @@ export function ReaderPage({
       if (!bookId || !mountRef.current) return;
       setLoading(true);
       setError(null);
+      progressDirtyRef.current = false;
+      progressSuppressionRef.current = createProgressSuppressionState(false);
+      if (progressTimerRef.current !== null) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
       try {
         const userBook = await localDb.userBooks.get(bookId);
         if (!userBook) throw new Error('书籍不存在于本地书架');
@@ -336,6 +438,23 @@ export function ReaderPage({
         localShelfStatusRef.current = userBook.shelf_status;
         latestAnchorRef.current = null;
         latestPercentRef.current = userBook.progress_percent;
+
+        // Notes are loaded before adapter.open() so ?note=<id> can resolve its anchor.
+        const localAnnotations = await loadLocalBookNotes(bookId);
+        if (cancelled) return;
+        annotationsRef.current = localAnnotations;
+        setBookNotes(localAnnotations);
+        setHighlightEdit(null);
+        setReturnSpot(null);
+        const bookAnchor = parseStoredAnchor(userBook.progress_anchor_json);
+        const resolvedTarget = resolveInitialReaderTarget(
+          bookAnchor,
+          localAnnotations.map((n) => ({ id: n.id, anchor: n.anchorValid ? n.anchor : null })),
+          noteIdParam,
+        );
+        const initialAnchor = resolvedTarget.anchor;
+        const isNoteDeepLink = Boolean(resolvedTarget.highlightNoteId);
+        progressSuppressionRef.current = createProgressSuppressionState(isNoteDeepLink);
 
         const source = await loadBookSource(bookId, format);
         if (cancelled || !mountRef.current) return;
@@ -366,12 +485,21 @@ export function ReaderPage({
         trackerRef.current = tracker;
 
         adapter.onRelocate((anchor, percentage, meta) => {
-          latestAnchorRef.current = anchor;
-          latestPercentRef.current = percentage;
+          setHighlightEdit(null);
           setProgressPct(percentage);
           if (meta?.chapterLabel !== undefined) setChapterLabel(meta.chapterLabel);
           if (meta?.chapterHref !== undefined) setChapterHref(meta.chapterHref);
           if (typeof meta?.columnCount === 'number') setColumnCount(meta.columnCount);
+
+          // While a note deep-link's initial open() is settling, only update
+          // visual state. Do not touch saved-progress refs/timer/session until
+          // the user genuinely interacts or navigates.
+          if (!shouldRecordRelocate(progressSuppressionRef.current.suppressed, false)) {
+            return;
+          }
+
+          latestAnchorRef.current = anchor;
+          latestPercentRef.current = percentage;
           tracker.recordActivity(percentage);
           progressDirtyRef.current = true;
 
@@ -402,6 +530,22 @@ export function ReaderPage({
         });
 
         adapter.onSelect((ev) => setSelection(ev));
+
+        adapter.onAnnotationClick?.((id, rect) => {
+          // Do not steal an active text selection (PDF selection lives in the
+          // parent document; EPUB selection is also guarded in the adapter).
+          const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+          if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+          const note = annotationsRef.current.find((n) => n.id === id);
+          if (!note) return;
+          setSelection(null);
+          selectionRef.current = null;
+          adapter.clearSelection?.();
+          setSettingsOpen(false);
+          setHighlightEdit({ noteId: id, rect });
+        });
+
+        adapter.onUserInteraction?.(() => resumeProgressTracking());
 
         adapter.onTap?.((zone) => {
           if (selectionRef.current) {
@@ -435,6 +579,7 @@ export function ReaderPage({
               pageFlipRef.current?.finishDrag(dir, ev.dx, ev.viewportWidth);
             }
             if (dir !== 0) {
+              resumeProgressTracking();
               setSettingsOpen(false);
               setSelection(null);
               selectionRef.current = null;
@@ -452,45 +597,33 @@ export function ReaderPage({
           triggerPageTurn(dir);
         });
 
-        let initialAnchor: Anchor | null = null;
-        if (userBook.progress_anchor_json) {
-          try {
-            initialAnchor = JSON.parse(userBook.progress_anchor_json) as Anchor;
-          } catch {
-            initialAnchor = null;
-          }
+        if (isNoteDeepLink) {
+          // The note anchor is only a temporary viewing position: keep the
+          // saved-progress refs anchored to the user's real prior progress.
+          latestAnchorRef.current = bookAnchor;
+          latestPercentRef.current = userBook.progress_percent;
+        } else {
+          latestAnchorRef.current = initialAnchor;
         }
-        latestAnchorRef.current = initialAnchor;
-        // Both adapters position to initialAnchor during open()
+        // Both adapters position to initialAnchor during open() (invariant §4.4)
         await adapter.open(source, initialAnchor);
         adapter.applySettings(settingsRef.current);
         setToc(adapter.getToc?.() ?? []);
 
-        // Load existing annotations for this book and render them
-        const localAnnotations: LocalBookNote[] = (
-          await localDb.annotations.where('book_id').equals(bookId).toArray()
-        )
-          .filter((a) => !a.deleted_at)
-          .map((a) => {
-            let anchor: Anchor = { type: 'epub-cfi', cfi: '', percentage: 0 };
-            try {
-              anchor = JSON.parse(a.anchor_json) as Anchor;
-            } catch {
-              // keep safe default
-            }
-            return {
-              id: a.id,
-              anchor,
-              color: a.color,
-              quote: a.quote_text,
-              prefix: a.context_prefix,
-              suffix: a.context_suffix,
-              noteMarkdown: a.note_markdown,
-            };
-          });
-        annotationsRef.current = localAnnotations;
-        setBookNotes(localAnnotations);
+        // Render annotations loaded before open
         adapter.renderAnnotations(localAnnotations);
+
+        if (resolvedTarget.highlightNoteId) {
+          engineRef.current?.pulseAnnotation?.(resolvedTarget.highlightNoteId);
+          const hasPriorSpot = Boolean(bookAnchor) || userBook.progress_percent > 0.001;
+          if (hasPriorSpot) {
+            setReturnSpot({
+              anchor: bookAnchor,
+              pct: Math.round(userBook.progress_percent * 100),
+              reason: 'note-deep-link',
+            });
+          }
+        }
 
         setLoading(false);
         setReaderReady(true);
@@ -571,7 +704,7 @@ export function ReaderPage({
       engineRef.current?.destroy();
       engineRef.current = null;
     };
-  }, [bookId, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown]);
+  }, [bookId, noteIdParam, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown, resumeProgressTracking]);
 
   // Observe remote-device progress pulled into IndexedDB while reading, and only
   // show the banner if the other device's position differs from our own.
@@ -618,6 +751,7 @@ export function ReaderPage({
   async function handleHighlight(color: string, noteMarkdown = '') {
     if (!bookId || !selection) return;
     const id = uuidv7();
+    const now = Date.now();
     await syncEngine.enqueueAnnotation({
       id,
       book_id: bookId,
@@ -629,7 +763,7 @@ export function ReaderPage({
       note_markdown: noteMarkdown,
       color,
       tags_json: '[]',
-      updated_at: Date.now(),
+      updated_at: now,
       deleted_at: null,
     });
     const next: LocalBookNote[] = [
@@ -642,6 +776,9 @@ export function ReaderPage({
         prefix: selection.prefix,
         suffix: selection.suffix,
         noteMarkdown,
+        updatedAt: now,
+        tagsJson: '[]',
+        anchorValid: true,
       },
     ];
     annotationsRef.current = next;
@@ -653,30 +790,66 @@ export function ReaderPage({
     void runSync();
   }
 
-  async function handleUpdateNote(note: LocalBookNote, nextMarkdown: string) {
+  async function persistAnnotation(
+    noteId: string,
+    patch: Partial<Pick<LocalBookNote, 'color' | 'noteMarkdown'>>,
+    successMessage: string,
+  ) {
     if (!bookId) return;
-    const now = Date.now();
-    await syncEngine.enqueueAnnotation({
-      id: note.id,
-      book_id: bookId,
-      anchor_type: note.anchor.type,
-      anchor_json: JSON.stringify(note.anchor),
-      quote_text: note.quote,
-      context_prefix: note.prefix,
-      context_suffix: note.suffix,
-      note_markdown: nextMarkdown,
-      color: note.color,
-      tags_json: '[]',
-      updated_at: now,
-      deleted_at: null,
-    });
-    const next = annotationsRef.current.map((n) =>
-      n.id === note.id ? { ...n, noteMarkdown: nextMarkdown } : n,
-    );
+    const current = annotationsRef.current.find((n) => n.id === noteId);
+    if (!current) return;
+    const updatedAt = Math.max(Date.now(), current.updatedAt + 1);
+    const updated: LocalBookNote = { ...current, ...patch, updatedAt };
+    // Optimistic local update before awaiting Dexie so back-to-back edits
+    // (e.g. textarea blur save then color click) compose instead of racing.
+    const next = annotationsRef.current.map((n) => (n.id === noteId ? updated : n));
     annotationsRef.current = next;
     setBookNotes(next);
-    toast('笔记已更新', 'success');
+    if (patch.color !== undefined) {
+      engineRef.current?.renderAnnotations(next);
+    }
+    try {
+      await syncEngine.enqueueAnnotation({
+        id: updated.id,
+        book_id: bookId,
+        anchor_type: updated.anchor.type,
+        anchor_json: JSON.stringify(updated.anchor),
+        quote_text: updated.quote,
+        context_prefix: updated.prefix,
+        context_suffix: updated.suffix,
+        note_markdown: updated.noteMarkdown,
+        color: updated.color,
+        tags_json: updated.tagsJson || '[]',
+        updated_at: updatedAt,
+        deleted_at: null,
+      });
+    } catch (err) {
+      const currentNotes = annotationsRef.current;
+      const stillOptimistic = currentNotes.some(
+        (n) => n.id === noteId && n.updatedAt === updatedAt,
+      );
+      if (stillOptimistic) {
+        const rolledBack = currentNotes.map((n) => (n.id === noteId ? current : n));
+        annotationsRef.current = rolledBack;
+        setBookNotes(rolledBack);
+        if (patch.color !== undefined) {
+          engineRef.current?.renderAnnotations(rolledBack);
+        }
+      }
+      console.error('[reader] failed to persist annotation', err);
+      toast(err instanceof Error ? `保存失败：${err.message}` : '保存失败，请重试', 'error');
+      return;
+    }
+    toast(successMessage, 'success');
     void runSync();
+  }
+
+  async function handleUpdateNote(note: LocalBookNote, nextMarkdown: string) {
+    await persistAnnotation(note.id, { noteMarkdown: nextMarkdown }, '笔记已更新');
+  }
+
+  async function handleUpdateColor(noteId: string, color: string) {
+    await persistAnnotation(noteId, { color }, '已更新高亮颜色');
   }
 
   function dismissFinishPrompt() {
@@ -722,25 +895,27 @@ export function ReaderPage({
 
   async function handleDeleteNote(note: LocalBookNote) {
     if (!bookId) return;
-    const now = Date.now();
+    const current = annotationsRef.current.find((n) => n.id === note.id) ?? note;
+    const deletedAt = Math.max(Date.now(), current.updatedAt + 1);
     await syncEngine.enqueueAnnotation({
-      id: note.id,
+      id: current.id,
       book_id: bookId,
-      anchor_type: note.anchor.type,
-      anchor_json: JSON.stringify(note.anchor),
-      quote_text: note.quote,
-      context_prefix: note.prefix,
-      context_suffix: note.suffix,
-      note_markdown: note.noteMarkdown,
-      color: note.color,
-      tags_json: '[]',
-      updated_at: now,
-      deleted_at: now,
+      anchor_type: current.anchor.type,
+      anchor_json: JSON.stringify(current.anchor),
+      quote_text: current.quote,
+      context_prefix: current.prefix,
+      context_suffix: current.suffix,
+      note_markdown: current.noteMarkdown,
+      color: current.color,
+      tags_json: current.tagsJson || '[]',
+      updated_at: deletedAt,
+      deleted_at: deletedAt,
     });
-    const next = annotationsRef.current.filter((n) => n.id !== note.id);
+    const next = annotationsRef.current.filter((n) => n.id !== current.id);
     annotationsRef.current = next;
     setBookNotes(next);
     engineRef.current?.renderAnnotations(next);
+    setHighlightEdit((cur) => (cur?.noteId === current.id ? null : cur));
     toast('已删除划线笔记', 'success');
     void runSync();
   }
@@ -1235,6 +1410,7 @@ export function ReaderPage({
 
       {/* Full-Bleed Reading Viewport */}
       <div
+        ref={viewportRef}
         className="relative flex-1 overflow-auto"
         onWheel={(e) => {
           if (bookFormat !== 'pdf' || e.ctrlKey || e.metaKey) return;
@@ -1301,6 +1477,7 @@ export function ReaderPage({
             pageFlipRef.current?.finishDrag(commitDir, dx, vw);
           }
           if (commitDir !== 0) {
+            resumeProgressTracking();
             setSettingsOpen(false);
             if (commitDir === 1) void engineRef.current?.next();
             else void engineRef.current?.prev();
@@ -1397,18 +1574,43 @@ export function ReaderPage({
       )}
 
       {/* Return-to-Previous-Location Undo Pill */}
-      {returnSpot && chromeVisible && (
-        <button
-          type="button"
-          onClick={() => {
-            void engineRef.current?.goTo(returnSpot.anchor);
-            setReturnSpot(null);
-          }}
-          className="toast-pill pressable fixed bottom-16 left-4 z-30 inline-flex items-center gap-1.5 rounded-full border border-stone-900/15 bg-[#1C1917]/90 px-3 py-1.5 text-[11px] font-medium text-[#FAF8F4] shadow-lg backdrop-blur-md"
+      {returnSpot && (chromeVisible || returnSpot.reason === 'note-deep-link') && (
+        <div
+          className={`toast-pill fixed bottom-16 left-4 z-30 inline-flex items-center gap-1 rounded-full border border-stone-900/15 bg-[#1C1917]/90 py-1.5 pl-3 text-[11px] font-medium text-[#FAF8F4] shadow-lg backdrop-blur-md ${
+            returnSpot.reason === 'note-deep-link' ? 'pr-1.5' : 'pr-3'
+          }`}
         >
-          <Undo2 className="h-3 w-3 text-[#E6B89C]" />
-          <span className="tabular-nums">返回 {returnSpot.pct}%</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              const target = returnSpot;
+              setReturnSpot(null);
+              resumeProgressTracking();
+              engineRef.current?.clearAnnotationPulse?.();
+              if (target.anchor) {
+                void engineRef.current?.goTo(target.anchor);
+              } else {
+                void engineRef.current?.goToFraction?.((target.pct ?? 0) / 100);
+              }
+            }}
+            className="pressable inline-flex items-center gap-1.5"
+          >
+            <Undo2 className="h-3 w-3 text-[#E6B89C]" />
+            <span className="whitespace-nowrap">
+              {returnSpot.reason === 'note-deep-link' ? '返回上次阅读位置' : `返回 ${returnSpot.pct}%`}
+            </span>
+          </button>
+          {returnSpot.reason === 'note-deep-link' && (
+            <button
+              type="button"
+              onClick={() => setReturnSpot(null)}
+              aria-label="关闭返回提示"
+              className="pressable rounded-full p-0.5 text-stone-400 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       )}
 
       {/* Floating Bottom Scrubber & Navigation Bar */}
@@ -1460,11 +1662,13 @@ export function ReaderPage({
                 onPointerUp={(e) => {
                   const v = Number(e.currentTarget.value);
                   setScrubValue(null);
+                  resumeProgressTracking();
                   void engineRef.current?.goToFraction?.(v / 1000);
                 }}
                 onKeyUp={(e) => {
                   const v = Number(e.currentTarget.value);
                   setScrubValue(null);
+                  resumeProgressTracking();
                   void engineRef.current?.goToFraction?.(v / 1000);
                 }}
                 className="reader-scrubber absolute inset-0 h-full w-full"
@@ -1535,6 +1739,7 @@ export function ReaderPage({
                           type="button"
                           onClick={() => {
                             rememberReturnSpot();
+                            resumeProgressTracking();
                             void engineRef.current?.goToHref?.(item.href);
                             setTocOpen(false);
                           }}
@@ -1619,6 +1824,7 @@ export function ReaderPage({
                       type="button"
                       onClick={() => {
                         rememberReturnSpot();
+                        resumeProgressTracking();
                         void engineRef.current?.goTo(n.anchor);
                         setNotesOpen(false);
                       }}
@@ -1665,6 +1871,25 @@ export function ReaderPage({
             </div>
           </aside>
         </div>
+      )}
+
+      {/* In-Page Highlight Editor Popover */}
+      {editingNote && highlightEdit && (
+        <HighlightEditPopover
+          key={editingNote.id}
+          note={{
+            id: editingNote.id,
+            quote: editingNote.quote,
+            color: editingNote.color,
+            noteMarkdown: editingNote.noteMarkdown,
+          }}
+          anchorRect={highlightEdit.rect}
+          theme={settings.theme}
+          onColorChange={(color) => handleUpdateColor(editingNote.id, color)}
+          onNoteSave={(noteMarkdown) => handleUpdateNote(editingNote, noteMarkdown)}
+          onDelete={() => handleDeleteNote(editingNote)}
+          onClose={() => setHighlightEdit(null)}
+        />
       )}
 
       {/* Origin-Aware Selection Popover (docked cleanly at bottom on touch devices to avoid iOS native callout overlap) */}
@@ -1753,6 +1978,7 @@ export function ReaderPage({
           message={syncNotice.message}
           onJump={() => {
             rememberReturnSpot();
+            resumeProgressTracking();
             void engineRef.current?.goTo(syncNotice.anchor);
             dismissedRemoteNoticeRef.current = syncNoticeKeyRef.current;
             syncNoticeKeyRef.current = null;

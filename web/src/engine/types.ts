@@ -37,6 +37,13 @@ export interface ReaderSelectionEvent {
   screenRect: { x: number; y: number; width: number; height: number };
 }
 
+export interface AnnotationScreenRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ReaderAction {
   id: string;
   label: string;
@@ -67,6 +74,10 @@ export interface ReaderEngine {
   ): void;
   onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void;
   onSelect(cb: (ev: ReaderSelectionEvent) => void): void;
+  onAnnotationClick?(cb: (id: string, rect: AnnotationScreenRect) => void): void;
+  onUserInteraction?(cb: () => void): void;
+  pulseAnnotation?(id: string): void;
+  clearAnnotationPulse?(): void;
   onTap?(cb: (zone: 'left' | 'center' | 'right') => void): void;
   onKeyDown?(cb: (ev: KeyboardEvent) => void): void;
   onSwipe?(cb: (ev: ReaderSwipeEvent) => void): void;

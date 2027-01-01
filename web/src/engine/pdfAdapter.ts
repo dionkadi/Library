@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type {
   Anchor,
+  AnnotationScreenRect,
   ReaderEngine,
   ReaderSettings,
   ReaderSelectionEvent,
@@ -44,6 +45,9 @@ export class PdfReaderAdapter implements ReaderEngine {
   private annotations: PdfAnnotationInput[] = [];
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
+  private annotationClickCb: ((id: string, rect: AnnotationScreenRect) => void) | null = null;
+  private rectCleanups: Array<() => void> = [];
+  private pulseAnimations: Animation[] = [];
   private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
   private renderGeneration = 0;
   private selectionCleanup: (() => void) | null = null;
@@ -347,7 +351,25 @@ export class PdfReaderAdapter implements ReaderEngine {
     });
   }
 
+  private clearHighlightListeners() {
+    for (const cleanup of this.rectCleanups) cleanup();
+    this.rectCleanups = [];
+  }
+
+  private cancelPulseAnimations() {
+    for (const anim of this.pulseAnimations) {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    this.pulseAnimations = [];
+  }
+
   private redrawHighlights() {
+    this.clearHighlightListeners();
+    this.cancelPulseAnimations();
     this.highlightSvg.replaceChildren();
     const w = parseFloat(this.pageEl.style.width) || 1;
     const h = parseFloat(this.pageEl.style.height) || 1;
@@ -363,6 +385,29 @@ export class PdfReaderAdapter implements ReaderEngine {
         rect.setAttribute('fill', fill);
         rect.setAttribute('fill-opacity', '0.35');
         rect.setAttribute('rx', '2');
+        rect.setAttribute('data-annotation-id', anno.id);
+        rect.style.pointerEvents = 'auto';
+        rect.style.cursor = 'pointer';
+        const handleClick = (e: MouseEvent) => {
+          // Allow drag-selection that starts/ends on a highlight: ignore the
+          // trailing click when text is selected instead of opening the editor.
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+          e.stopPropagation();
+          const box = rect.getBoundingClientRect();
+          if (box.width > 0 || box.height > 0) {
+            this.annotationClickCb?.(anno.id, {
+              x: box.left,
+              y: box.top,
+              width: box.width,
+              height: box.height,
+            });
+          } else {
+            this.annotationClickCb?.(anno.id, { x: e.clientX, y: e.clientY, width: 0, height: 0 });
+          }
+        };
+        rect.addEventListener('click', handleClick);
+        this.rectCleanups.push(() => rect.removeEventListener('click', handleClick));
         this.highlightSvg.append(rect);
       }
     }
@@ -432,15 +477,55 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.tapCb = cb;
   }
 
+  onAnnotationClick(cb: (id: string, rect: AnnotationScreenRect) => void): void {
+    this.annotationClickCb = cb;
+  }
+
+  pulseAnnotation(id: string): void {
+    this.clearAnnotationPulse();
+    if (prefersReducedMotion()) return;
+    const rects = Array.from(
+      this.highlightSvg.querySelectorAll<SVGRectElement>('rect[data-annotation-id]'),
+    ).filter((rect) => rect.getAttribute('data-annotation-id') === id);
+    for (const rect of rects) {
+      if (typeof rect.animate !== 'function') continue;
+      try {
+        const anim = rect.animate(
+          [
+            { opacity: 1 },
+            { opacity: 0.2 },
+            { opacity: 1 },
+            { opacity: 0.2 },
+            { opacity: 1 },
+          ],
+          { duration: 1200, easing: 'ease-in-out' },
+        );
+        this.pulseAnimations.push(anim);
+        anim.onfinish = () => {
+          this.pulseAnimations = this.pulseAnimations.filter((a) => a !== anim);
+        };
+      } catch {
+        // WAAPI unavailable
+      }
+    }
+  }
+
+  clearAnnotationPulse(): void {
+    this.cancelPulseAnimations();
+  }
+
   destroy(): void {
     this.renderGeneration++;
     this.activePageAnim?.cancel();
+    this.clearHighlightListeners();
+    this.cancelPulseAnimations();
     this.textLayer?.cancel();
     this.selectionCleanup?.();
     this.gestureCleanup?.();
     void this.loadingTask?.destroy();
     this.loadingTask = null;
     this.pdf = null;
+    this.annotationClickCb = null;
     this.pageEl.remove();
   }
 }

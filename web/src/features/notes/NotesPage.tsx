@@ -162,7 +162,8 @@ export function NotesPage() {
               >
                 <div className="mb-3 flex items-center justify-between gap-2 text-xs">
                   <Link
-                    to={`/read/${note.book_id}`}
+                    to={`/read/${note.book_id}?note=${encodeURIComponent(note.id)}`}
+                    title="打开原文并定位到此高亮"
                     className="inline-flex min-w-0 items-center gap-1.5 font-medium text-stone-600 hover:text-[#A64B2A]"
                   >
                     <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#A64B2A]" />
@@ -171,12 +172,22 @@ export function NotesPage() {
                   <span className="shrink-0 text-[11px] text-stone-400 tabular-nums">{dateStr}</span>
                 </div>
 
-                <blockquote
-                  className="border-l-[3px] pl-3.5 text-sm leading-relaxed text-[#1C1917]"
-                  style={{ borderColor: themeHighlightColor(note.color) }}
+                <Link
+                  to={`/read/${note.book_id}?note=${encodeURIComponent(note.id)}`}
+                  title="打开原文并定位到此高亮"
+                  className="group block"
                 >
-                  {note.quote_text}
-                </blockquote>
+                  <blockquote
+                    className="border-l-[3px] pl-3.5 text-sm leading-relaxed text-[#1C1917] transition-colors group-hover:text-[#A64B2A]"
+                    style={{ borderColor: themeHighlightColor(note.color) }}
+                  >
+                    {note.quote_text}
+                  </blockquote>
+                  <span className="mt-1.5 inline-flex items-center gap-1 pl-3.5 text-[11px] font-medium text-[#A64B2A]/80 group-hover:text-[#A64B2A]">
+                    <BookOpen className="h-3 w-3" />
+                    <span>定位到原文高亮</span>
+                  </span>
+                </Link>
 
                 <textarea
                   key={`${note.id}:${note.updated_at}`}

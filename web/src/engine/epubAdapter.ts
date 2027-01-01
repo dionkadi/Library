@@ -3,6 +3,7 @@ import type { View, FoliateLocation, FoliateTocItem } from 'foliate-js/view.js';
 import { Overlayer } from 'foliate-js/overlayer.js';
 import type {
   Anchor,
+  AnnotationScreenRect,
   ReaderEngine,
   ReaderSettings,
   ReaderSelectionEvent,
@@ -31,8 +32,14 @@ export interface EpubAnnotationInput {
 
 interface DrawAnnotationDetail {
   draw: (func: typeof Overlayer.highlight, opts: { color: string }) => void;
-  annotation: { color?: string; value?: string };
+  annotation: { color?: string; value?: string; id?: string };
   doc?: Document;
+  range?: Range;
+}
+
+interface ShowAnnotationDetail {
+  value?: string;
+  index?: number;
   range?: Range;
 }
 
@@ -72,6 +79,15 @@ export class EpubReaderAdapter implements ReaderEngine {
   private boundSrcdocUrls = new Set<string>();
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
+  private annotationClickCb: ((id: string, rect: AnnotationScreenRect) => void) | null = null;
+  private userInteractionCb: (() => void) | null = null;
+  private annotationIdByKey = new Map<string, string>();
+  private annotationElements = new Map<string, SVGElement>();
+  private pulseTargetId: string | null = null;
+  private pulseTimer: number | null = null;
+  private pulseAnimations: Animation[] = [];
+  private suppressAnnotationTapUntil = 0;
+  private pendingTapTimers = new Set<number>();
   private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
   private keyDownCb: ((ev: KeyboardEvent) => void) | null = null;
   private swipeCb: ((ev: ReaderSwipeEvent) => void) | null = null;
@@ -83,6 +99,10 @@ export class EpubReaderAdapter implements ReaderEngine {
   async open(source: File | string, initialAnchor?: Anchor | null): Promise<void> {
     this.releaseSrcdocBridge?.();
     this.releaseSrcdocBridge = acquireIframeSrcdocBridge();
+    this.annotationIdByKey.clear();
+    this.annotationElements.clear();
+    this.cancelPulse();
+    this.cancelPendingTaps();
 
     const view = document.createElement('foliate-view') as View;
     view.style.width = '100%';
@@ -159,7 +179,44 @@ export class EpubReaderAdapter implements ReaderEngine {
       const detail = (ev as CustomEvent<DrawAnnotationDetail>).detail;
       if (!detail) return;
       const color = themeHighlightColor(detail.annotation?.color ?? 'yellow');
-      detail.draw(Overlayer.highlight, { color });
+      const annotationId =
+        detail.annotation?.id ??
+        (detail.annotation?.value ? this.annotationIdByKey.get(detail.annotation.value) : undefined);
+      detail.draw(
+        (rects, opts) => {
+          const element = Overlayer.highlight(rects, opts);
+          if (annotationId) {
+            // Keep the map pointing at the latest element even after foliate
+            // overlayer.redraw() calls this draw wrapper again.
+            this.annotationElements.set(annotationId, element);
+            if (this.pulseTargetId === annotationId) {
+              this.animatePulse(element);
+            }
+          }
+          return element;
+        },
+        { color },
+      );
+    });
+
+    view.addEventListener('show-annotation', (ev: Event) => {
+      const detail = (ev as CustomEvent<ShowAnnotationDetail>).detail;
+      if (!detail?.value) return;
+      this.cancelPendingTaps();
+      // A drag-selection that ends on a highlight still fires click/show-annotation.
+      // Keep the selection flow intact instead of opening the edit popover.
+      const selectionDoc =
+        detail.range?.startContainer?.ownerDocument ??
+        (detail.index !== undefined ? this.currentDocs.get(detail.index) : undefined);
+      const sel = selectionDoc?.getSelection() ?? window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      if (!this.annotationClickCb) return;
+      const annotationId =
+        this.annotationIdByKey.get(detail.value) ??
+        (this.annotations.some((a) => a.id === detail.value) ? detail.value : null);
+      if (!annotationId) return;
+      this.suppressAnnotationTapUntil = Date.now() + 300;
+      this.annotationClickCb(annotationId, this.annotationRect(detail.range, detail.index));
     });
 
     this.annotationsLoaded = false;
@@ -357,6 +414,7 @@ export class EpubReaderAdapter implements ReaderEngine {
     };
 
     const handlePointerDown = (e: PointerEvent) => {
+      this.userInteractionCb?.();
       if (e.button !== 0) return;
       pointerDownPos = { x: e.clientX, y: e.clientY };
     };
@@ -364,11 +422,18 @@ export class EpubReaderAdapter implements ReaderEngine {
     const handleClick = (e: MouseEvent) => {
       if (!this.tapCb) return;
       if (Date.now() < suppressClickUntil) return;
+      if (Date.now() < this.suppressAnnotationTapUntil) return;
       const target = e.target as Element | null;
-      if (target?.closest('a, button, input, summary, details, video, audio')) return;
+      if (target?.closest('a, button, input, summary, details, video, audio')) {
+        this.cancelPendingTaps();
+        return;
+      }
 
       const sel = doc.getSelection();
-      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        this.cancelPendingTaps();
+        return;
+      }
       if (pointerDownPos) {
         const dx = Math.abs(e.clientX - pointerDownPos.x);
         const dy = Math.abs(e.clientY - pointerDownPos.y);
@@ -380,17 +445,32 @@ export class EpubReaderAdapter implements ReaderEngine {
       const ratio = window.innerWidth > 0 ? viewportX / window.innerWidth : 0.5;
       const zone: 'left' | 'center' | 'right' =
         ratio < 0.26 ? 'left' : ratio > 0.74 ? 'right' : 'center';
-      this.tapCb(zone);
+
+      // Defer tap dispatch so foliate's document click listener (which may run
+      // before or after ours depending on section load timing) can emit
+      // `show-annotation` and cancel the pending tap first. Selection/deferred
+      // timer checks keep drag-selections safe too.
+      const timer = window.setTimeout(() => {
+        this.pendingTapTimers.delete(timer);
+        if (!this.tapCb) return;
+        if (Date.now() < this.suppressAnnotationTapUntil) return;
+        const currentSel = doc.getSelection();
+        if (currentSel && !currentSel.isCollapsed && currentSel.toString().trim().length > 0) return;
+        this.tapCb(zone);
+      }, 0);
+      this.pendingTapTimers.add(timer);
     };
 
     // Forward keyboard shortcuts when focus is inside the EPUB iframe
     const handleKeyDown = (e: KeyboardEvent) => {
+      this.userInteractionCb?.();
       this.keyDownCb?.(e);
     };
 
     // Smooth finger-coupled horizontal swipe inside EPUB iframe (capture phase so
     // foliate-paginator's un-animated drag does not fight our paper-peel curl in flip mode)
     const handleTouchStart = (e: TouchEvent) => {
+      this.userInteractionCb?.();
       if (this.settings?.flow === 'scrolled' || !this.swipeCb) return;
       if (e.touches.length !== 1) {
         touchState = null;
@@ -493,6 +573,7 @@ export class EpubReaderAdapter implements ReaderEngine {
     };
 
     const handleWheel = (e: WheelEvent) => {
+      this.userInteractionCb?.();
       if (this.settings?.flow === 'scrolled' || !this.wheelTurnCb) return;
       if (e.ctrlKey || e.metaKey) return; // allow pinch-zoom
       const absX = Math.abs(e.deltaX);
@@ -530,6 +611,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       doc.removeEventListener('touchend', handleTouchEnd, true);
       doc.removeEventListener('touchcancel', handleTouchCancel, true);
       doc.removeEventListener('wheel', handleWheel);
+      this.cancelPendingTaps();
     });
   }
 
@@ -735,6 +817,8 @@ export class EpubReaderAdapter implements ReaderEngine {
         try {
           const resolved = view.resolveCFI(cfi);
           if (resolved.index === index) {
+            this.annotationIdByKey.set(cfi, anno.id);
+            this.annotationIdByKey.set(anno.id, anno.id);
             void view.addAnnotation({ value: cfi, color: anno.color, id: anno.id });
             continue;
           }
@@ -775,15 +859,115 @@ export class EpubReaderAdapter implements ReaderEngine {
     for (const pending of this.pendingFallbackRanges) {
       if (pending.sectionIndex !== index) continue;
       try {
-        overlayer.add(pending.id, pending.range, Overlayer.highlight, { color: pending.color });
+        overlayer.add(
+          pending.id,
+          pending.range,
+          (rects, opts) => {
+            const element = Overlayer.highlight(rects, opts);
+            // Updated on every Overlayer.redraw() call as well as initial add.
+            this.annotationElements.set(pending.id, element);
+            if (this.pulseTargetId === pending.id) {
+              this.animatePulse(element);
+            }
+            return element;
+          },
+          { color: pending.color },
+        );
+        this.annotationIdByKey.set(pending.id, pending.id);
       } catch {
         // document may have been replaced
       }
     }
   }
 
+  private annotationRect(range: Range | undefined, index: number | undefined): AnnotationScreenRect {
+    let rect: DOMRect | null = null;
+    if (range) {
+      try {
+        const box = range.getBoundingClientRect();
+        if (box.width > 0 || box.height > 0) rect = box;
+      } catch {
+        // detached range
+      }
+    }
+    const doc = range?.startContainer?.ownerDocument ?? (index !== undefined ? this.currentDocs.get(index) : undefined);
+    const frameRect = (doc?.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
+    if (rect) {
+      return {
+        x: rect.left + (frameRect?.left ?? 0),
+        y: rect.top + (frameRect?.top ?? 0),
+        width: rect.width,
+        height: rect.height,
+      };
+    }
+    if (frameRect) {
+      return {
+        x: frameRect.left + frameRect.width / 2,
+        y: frameRect.top + frameRect.height / 2,
+        width: 0,
+        height: 0,
+      };
+    }
+    const mountRect = this.mountTo.getBoundingClientRect();
+    return {
+      x: mountRect.left + mountRect.width / 2,
+      y: mountRect.top + mountRect.height / 2,
+      width: 0,
+      height: 0,
+    };
+  }
+
+  private animatePulse(element: SVGElement) {
+    if (prefersReducedMotion()) return;
+    if (typeof element.animate !== 'function') return;
+    try {
+      const anim = element.animate(
+        [
+          { opacity: 1 },
+          { opacity: 0.2 },
+          { opacity: 1 },
+          { opacity: 0.2 },
+          { opacity: 1 },
+        ],
+        { duration: 1200, easing: 'ease-in-out' },
+      );
+      this.pulseAnimations.push(anim);
+      anim.onfinish = () => {
+        this.pulseAnimations = this.pulseAnimations.filter((a) => a !== anim);
+      };
+    } catch {
+      // WAAPI unavailable
+    }
+  }
+
+  private cancelPulse() {
+    for (const anim of this.pulseAnimations) {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    this.pulseAnimations = [];
+    if (this.pulseTimer !== null) {
+      window.clearTimeout(this.pulseTimer);
+      this.pulseTimer = null;
+    }
+    this.pulseTargetId = null;
+  }
+
+  private cancelPendingTaps() {
+    for (const timer of this.pendingTapTimers) {
+      window.clearTimeout(timer);
+    }
+    this.pendingTapTimers.clear();
+  }
+
   renderAnnotations(annotations: EpubAnnotationInput[]): void {
     this.annotationsLoaded = true;
+    this.cancelPulse();
+    this.annotationIdByKey.clear();
+    this.annotationElements.clear();
     const contents = this.view?.renderer.getContents() ?? [];
     for (const content of contents) {
       for (const prev of this.previousAnnotations) {
@@ -809,6 +993,31 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.selectCb = cb;
   }
 
+  onAnnotationClick(cb: (id: string, rect: AnnotationScreenRect) => void): void {
+    this.annotationClickCb = cb;
+  }
+
+  onUserInteraction(cb: () => void): void {
+    this.userInteractionCb = cb;
+  }
+
+  pulseAnnotation(id: string): void {
+    this.cancelPulse();
+    this.pulseTargetId = id;
+    const existing = this.annotationElements.get(id);
+    if (existing) {
+      this.animatePulse(existing);
+    }
+    this.pulseTimer = window.setTimeout(() => {
+      this.pulseTimer = null;
+      if (this.pulseTargetId === id) this.pulseTargetId = null;
+    }, 2400);
+  }
+
+  clearAnnotationPulse(): void {
+    this.cancelPulse();
+  }
+
   onTap(cb: (zone: 'left' | 'center' | 'right') => void): void {
     this.tapCb = cb;
   }
@@ -827,6 +1036,10 @@ export class EpubReaderAdapter implements ReaderEngine {
 
   destroy(): void {
     this.activePageAnim?.cancel();
+    this.cancelPulse();
+    this.cancelPendingTaps();
+    this.annotationIdByKey.clear();
+    this.annotationElements.clear();
     for (const cleanup of this.attachedDocs.values()) cleanup();
     this.attachedDocs.clear();
     this.currentDocs.clear();
@@ -841,6 +1054,8 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.releaseSrcdocBridge = null;
     this.relocateCb = null;
     this.selectCb = null;
+    this.annotationClickCb = null;
+    this.userInteractionCb = null;
     this.tapCb = null;
     this.keyDownCb = null;
     this.swipeCb = null;
