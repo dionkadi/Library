@@ -1,4 +1,29 @@
-use personal_library::{config::Config, db::DbPools};
+use axum::{
+    http::StatusCode,
+    middleware,
+    routing::get,
+    Router,
+};
+use personal_library::{
+    api::{
+        auth::{auth_router, AuthApiState},
+        library::{library_router, LibraryApiState},
+        middleware::{security_headers_middleware, RateLimiter},
+        static_assets::serve_spa,
+        storage::local_storage_router,
+        sync::{sync_router, SyncApiState},
+    },
+    auth::service::AuthService,
+    config::Config,
+    db::DbPools,
+    jobs::JobRunner,
+    library::service::LibraryService,
+    storage::build_storage,
+    sync::service::SyncService,
+};
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,7 +43,83 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = Config::from_env()?;
-    let _pools = DbPools::connect(&cfg.database_path).await?;
-    tracing::info!(bind = %cfg.bind_addr, db = %cfg.database_path, "personal-library initialized");
+    let pools = DbPools::connect(&cfg.database_path).await?;
+    let storage_bundle = build_storage(&cfg.storage)?;
+
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage_bundle.storage.clone()));
+    jobs.clone().spawn_background();
+
+    let auth_service = Arc::new(AuthService::new(
+        pools.clone(),
+        cfg.jwt_secret.clone(),
+        cfg.bootstrap_token.clone(),
+    ));
+    let auth_state = Arc::new(AuthApiState {
+        service: auth_service,
+        rate_limiter: Arc::new(RateLimiter::new(30, Duration::from_secs(60))),
+        cookie_secure: cfg.cookie_secure,
+    });
+
+    let library_service = Arc::new(LibraryService::new(
+        pools.clone(),
+        storage_bundle.storage.clone(),
+        jobs.clone(),
+        cfg.max_epub_bytes,
+        cfg.max_pdf_bytes,
+    ));
+    let library_state = Arc::new(LibraryApiState {
+        library: library_service,
+        jwt_secret: cfg.jwt_secret.clone(),
+    });
+
+    let sync_state = Arc::new(SyncApiState {
+        sync: Arc::new(SyncService::new(pools.clone())),
+        jwt_secret: cfg.jwt_secret.clone(),
+    });
+
+    let mut app: Router = Router::new()
+        .merge(auth_router(auth_state))
+        .merge(library_router(library_state))
+        .merge(sync_router(sync_state))
+        .route("/api/health", get(|| async { (StatusCode::OK, "ok") }));
+
+    if let Some(ref local) = storage_bundle.local {
+        app = app.merge(local_storage_router(local.clone()));
+    }
+
+    let app = app
+        .fallback(serve_spa)
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http());
+
+    let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
+    tracing::info!(bind = %cfg.bind_addr, db = %cfg.database_path, "personal-library listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
 }
