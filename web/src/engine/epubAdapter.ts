@@ -5,21 +5,243 @@ import type {
   Anchor,
   AnnotationScreenRect,
   ReaderEngine,
+  ReaderFootnoteEvent,
+  ReaderImageClickEvent,
   ReaderSettings,
   ReaderSelectionEvent,
   ReaderSwipeEvent,
   RelocateMeta,
+  SearchMatch,
   TocEntry,
 } from './types';
 import { findQuoteOffsets } from './cfiFallback';
 import { themeHighlightColor } from './colors';
 import { rangeFromTextOffsets } from './textRange';
 import { convertXhtmlToHtml } from './xhtmlToHtml';
+import { buildEpubStylesCss } from './epubStyles';
+import {
+  resolveBookRelativeFootnoteHref,
+  type FoliateFootnoteBookLike,
+} from './epubFootnote';
 import {
   acquireIframeSrcdocBridge,
   registerIframeSrcdoc,
   unregisterIframeSrcdoc,
 } from './iframeSrcdocBridge';
+
+export { buildEpubStylesCss } from './epubStyles';
+
+const OPS_NS = 'http://www.idpf.org/2007/ops';
+const NOTEREF_TYPES = new Set(['noteref', 'biblioref', 'glossref']);
+const NOTEREF_ROLES = new Set(['doc-noteref', 'doc-biblioref', 'doc-glossref']);
+const FOOTNOTE_TYPES = new Set([
+  'footnote',
+  'endnote',
+  'rearnote',
+  'note',
+  'biblioentry',
+  'glossdef',
+]);
+const FOOTNOTE_ROLES = new Set([
+  'doc-footnote',
+  'doc-endnote',
+  'doc-note',
+  'doc-biblioentry',
+  'doc-glossdef',
+]);
+const INLINE_TAGS = new Set([
+  'a',
+  'span',
+  'sup',
+  'sub',
+  'em',
+  'strong',
+  'i',
+  'b',
+  'small',
+  'big',
+  'code',
+  's',
+  'u',
+]);
+const BLOCK_TAGS = new Set([
+  'p',
+  'div',
+  'li',
+  'blockquote',
+  'tr',
+  'section',
+  'aside',
+  'article',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'figcaption',
+  'table',
+]);
+
+function getEpubTypes(el: Element): Set<string> {
+  let raw = '';
+  try {
+    raw = el.getAttribute('epub:type') ?? '';
+  } catch {
+    raw = '';
+  }
+  if (!raw) {
+    try {
+      raw = el.getAttributeNS(OPS_NS, 'type') ?? '';
+    } catch {
+      raw = '';
+    }
+  }
+  return new Set(raw.split(/\s+/).filter(Boolean));
+}
+
+function getAttrTokens(el: Element, name: string): Set<string> {
+  const raw = el.getAttribute(name) ?? '';
+  return new Set(raw.split(/\s+/).filter(Boolean));
+}
+
+function fragmentIdFromHref(href: string): string {
+  const idx = href.indexOf('#');
+  if (idx < 0) return '';
+  const raw = href.slice(idx + 1);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function decodeSafePath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+function findElementById(doc: Document, id: string): Element | null {
+  if (!id) return null;
+  try {
+    const el = doc.getElementById(id);
+    if (el) return el;
+  } catch {
+    // fall through to attribute lookup
+  }
+  try {
+    const escaped = id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return doc.querySelector(`[id="${escaped}"]`);
+  } catch {
+    return null;
+  }
+}
+
+function isFootnoteishTarget(el: Element): boolean {
+  const types = getEpubTypes(el);
+  const roles = getAttrTokens(el, 'role');
+  for (const t of types) if (FOOTNOTE_TYPES.has(t)) return true;
+  for (const r of roles) if (FOOTNOTE_ROLES.has(r)) return true;
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'aside') return true;
+  const marker = `${el.id} ${el.getAttribute('class') ?? ''}`.toLowerCase();
+  return /footnote|endnote|rearnote|noteref|biblioentry/.test(marker);
+}
+
+function isFootnoteReference(a: Element, doc: Document): boolean {
+  const types = getEpubTypes(a);
+  const roles = getAttrTokens(a, 'role');
+  for (const t of types) if (NOTEREF_TYPES.has(t)) return true;
+  for (const r of roles) if (NOTEREF_ROLES.has(r)) return true;
+  const href = a.getAttribute('href') ?? '';
+  if (!href.includes('#')) return false;
+  if (!href.startsWith('#')) return false;
+  const target = findElementById(doc, fragmentIdFromHref(href));
+  if (!target) return false;
+  if (isFootnoteishTarget(target)) return true;
+  return false;
+}
+
+function isBacklink(el: Element): boolean {
+  const types = getEpubTypes(el);
+  if (types.has('backlink')) return true;
+  const roles = getAttrTokens(el, 'role');
+  return roles.has('doc-backlink');
+}
+
+/** Convert a footnote element into safe plain text with paragraph breaks. */
+function elementToPlainText(root: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      parts.push(node.textContent ?? '');
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript') return;
+    if (isBacklink(el)) return;
+    if (tag === 'br') {
+      parts.push('\n');
+      return;
+    }
+    const block = BLOCK_TAGS.has(tag);
+    if (block) parts.push('\n');
+    for (const child of Array.from(el.childNodes)) walk(child);
+    if (block) parts.push('\n');
+  };
+  walk(root);
+  return parts
+    .join('')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractFootnoteElement(target: Element, doc: Document): Element {
+  let el = target;
+  while (INLINE_TAGS.has(el.tagName.toLowerCase())) {
+    const parent = el.parentElement;
+    if (!parent || parent === doc.body) break;
+    el = parent;
+  }
+  return el;
+}
+
+function extractFootnoteContent(doc: Document, href: string): string | null {
+  const id = fragmentIdFromHref(href);
+  if (!id) return null;
+  const target = findElementById(doc, id);
+  if (!target) return null;
+  return elementToPlainText(extractFootnoteElement(target, doc));
+}
+
+function buildSpineFallbackToc(
+  sections?: Array<{ id: string; linear?: string }>,
+): TocEntry[] {
+  if (!sections?.length) return [];
+  const out: TocEntry[] = [];
+  sections.forEach((section, index) => {
+    const href = section.id?.trim();
+    if (!href) return;
+    let base = href.split('/').pop() ?? href;
+    base = base.replace(/\.[^./]+$/, '');
+    try {
+      base = decodeURIComponent(base);
+    } catch {
+      // keep raw
+    }
+    const label = base.replace(/[_]+/g, ' ').trim() || `第 ${index + 1} 节`;
+    out.push({ label, href, depth: 0 });
+  });
+  return out;
+}
 
 export interface EpubAnnotationInput {
   id: string;
@@ -80,7 +302,10 @@ export class EpubReaderAdapter implements ReaderEngine {
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
   private annotationClickCb: ((id: string, rect: AnnotationScreenRect) => void) | null = null;
+  private imageClickCb: ((ev: ReaderImageClickEvent) => void) | null = null;
+  private footnoteCb: ((ev: ReaderFootnoteEvent) => void) | null = null;
   private userInteractionCb: (() => void) | null = null;
+  private searchToken = 0;
   private annotationIdByKey = new Map<string, string>();
   private annotationElements = new Map<string, SVGElement>();
   private pulseTargetId: string | null = null;
@@ -117,7 +342,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       const changedSection = detail.index !== this.currentSectionIndex;
       this.currentSectionIndex = detail.index;
       this.currentDocs.set(detail.index, detail.doc);
-      this.attachDocListeners(detail.doc);
+      this.attachDocListeners(detail.doc, detail.index);
 
       // Block scripts in EPUB documents as a second line of defense beside CSP
       try {
@@ -311,7 +536,9 @@ export class EpubReaderAdapter implements ReaderEngine {
       }
     }
 
-    this.toc = flattenToc(view.book?.toc);
+    const primaryToc = flattenToc(view.book?.toc);
+    this.toc =
+      primaryToc.length > 0 ? primaryToc : buildSpineFallbackToc(bookAny?.sections);
     if (this.settings) {
       this.applySettings(this.settings);
     }
@@ -347,6 +574,98 @@ export class EpubReaderAdapter implements ReaderEngine {
     if (!this.view || !href) return;
     this.lastTurnDirection = 0;
     await this.view.goTo(href);
+  }
+
+  async *search(query: string, signal?: AbortSignal): AsyncGenerator<SearchMatch> {
+    const view = this.view;
+    const q = query.trim();
+    if (!view || !q) return;
+    type FoliateSearchExcerpt = { pre?: string; match?: string; post?: string };
+    type FoliateSearchSubitem = { cfi?: string; excerpt?: FoliateSearchExcerpt };
+    type FoliateSearchResult =
+      | string
+      | { progress?: number }
+      | { index?: number; label?: string; subitems?: FoliateSearchSubitem[] }
+      | FoliateSearchSubitem;
+    const viewAny = view as unknown as {
+      search?: (opts: { query: string }) => AsyncGenerator<FoliateSearchResult>;
+      clearSearch?: () => void;
+    };
+    if (typeof viewAny.search !== 'function') return;
+
+    const token = ++this.searchToken;
+    const mapMatch = (
+      sub: FoliateSearchSubitem,
+      label?: string,
+      fallbackId?: string,
+    ): SearchMatch | null => {
+      const cfi = sub.cfi ?? '';
+      if (!cfi) return null;
+      const ex = sub.excerpt ?? {};
+      const prefix = ex.pre ?? '';
+      const match = ex.match ?? '';
+      const suffix = ex.post ?? '';
+      return {
+        id: `epub:${cfi}${fallbackId ? `:${fallbackId}` : ''}`,
+        cfi,
+        href: cfi,
+        label,
+        excerpt: `${prefix}${match}${suffix}`,
+        prefix,
+        match,
+        suffix,
+      };
+    };
+
+    try {
+      for await (const result of viewAny.search({ query: q })) {
+        if (signal?.aborted || token !== this.searchToken) break;
+        if (result === 'done') return;
+        if (!result || typeof result !== 'object') continue;
+        const group = result as {
+          label?: string;
+          subitems?: FoliateSearchSubitem[];
+          cfi?: string;
+          excerpt?: FoliateSearchExcerpt;
+        };
+        if (Array.isArray(group.subitems)) {
+          let subIndex = 0;
+          for (const sub of group.subitems) {
+            if (signal?.aborted || token !== this.searchToken) break;
+            const match = mapMatch(sub, group.label, String(subIndex));
+            subIndex += 1;
+            if (match) yield match;
+          }
+          // Do not pull the next section out of foliate's search generator
+          // once this search has been aborted or superseded.
+          if (signal?.aborted || token !== this.searchToken) break;
+        } else if (typeof group.cfi === 'string') {
+          const match = mapMatch(group as FoliateSearchSubitem, group.label);
+          if (match) yield match;
+          if (signal?.aborted || token !== this.searchToken) break;
+        }
+      }
+    } finally {
+      // Only clear the view's search highlights if this invocation is still
+      // the active search (a newer search clears on its own start).
+      if (signal?.aborted && token === this.searchToken) {
+        try {
+          viewAny.clearSearch?.();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  clearSearch(): void {
+    this.searchToken += 1;
+    try {
+      const viewAny = this.view as unknown as { clearSearch?: () => void } | null;
+      viewAny?.clearSearch?.();
+    } catch {
+      // ignore
+    }
   }
 
   async goToFraction(fraction: number): Promise<void> {
@@ -396,7 +715,81 @@ export class EpubReaderAdapter implements ReaderEngine {
     }
   }
 
-  private attachDocListeners(doc: Document) {
+  private async resolveFootnoteContentAsync(
+    doc: Document,
+    href: string,
+    sectionIndex: number,
+  ): Promise<string> {
+    // Same-document fragment links never need cross-section resolution.
+    if (href.startsWith('#')) {
+      return extractFootnoteContent(doc, href) ?? '';
+    }
+
+    const view = this.view as unknown as { book?: FoliateFootnoteBookLike } | null;
+    const book = view?.book;
+    const sections = book?.sections;
+    const currentSection =
+      sections?.[sectionIndex] ?? sections?.[this.currentSectionIndex];
+    const bookRelativeHref = resolveBookRelativeFootnoteHref(currentSection, href);
+    const fragment = fragmentIdFromHref(href) || fragmentIdFromHref(bookRelativeHref);
+
+    try {
+      const resolved = book?.resolveHref?.(bookRelativeHref);
+      let targetIndex =
+        typeof resolved?.index === 'number' && resolved.index >= 0 ? resolved.index : -1;
+      const resolvedSection =
+        targetIndex >= 0 ? sections?.[targetIndex] : undefined;
+      if (
+        (targetIndex < 0 || !resolvedSection || typeof resolvedSection.createDocument !== 'function') &&
+        sections?.length
+      ) {
+        // `book.resolveHref` matches manifest hrefs exactly; if it still misses
+        // (e.g. percent-encoding differences), match the resolved path directly
+        // against the spine section ids.
+        const wantedPath = decodeSafePath(bookRelativeHref.split('#')[0] ?? '');
+        targetIndex = sections.findIndex(
+          (section) =>
+            Boolean(section.id) &&
+            decodeSafePath((section.id ?? '').split('#')[0] ?? '') === wantedPath,
+        );
+      }
+
+      if (targetIndex >= 0) {
+        const section = sections?.[targetIndex];
+        if (section && typeof section.createDocument === 'function') {
+          const otherDoc = await section.createDocument();
+          let target: Element | null = null;
+          if (fragment) {
+            target = findElementById(otherDoc, fragment);
+          }
+          if (!target && resolved && resolved.index === targetIndex && resolved.anchor) {
+            const anchored = resolved.anchor(otherDoc);
+            if (anchored) {
+              const node = anchored as Node;
+              if (node.nodeType === 1) {
+                target = node as Element;
+              } else if (node.nodeType === 3) {
+                target = node.parentElement;
+              } else if (node.nodeType === 11) {
+                target = (node as DocumentFragment).firstElementChild;
+              } else if ((anchored as Range).commonAncestorContainer) {
+                const common = (anchored as Range).commonAncestorContainer;
+                target = common.nodeType === 1 ? (common as Element) : common.parentElement;
+              }
+            }
+          }
+          if (target) {
+            return elementToPlainText(extractFootnoteElement(target, otherDoc));
+          }
+        }
+      }
+    } catch {
+      // fall through to same-document lookup below
+    }
+    return extractFootnoteContent(doc, href) ?? '';
+  }
+
+  private attachDocListeners(doc: Document, sectionIndex: number) {
     if (this.attachedDocs.has(doc)) return;
     let pointerDownPos: { x: number; y: number } | null = null;
     let suppressClickUntil = 0;
@@ -424,7 +817,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       if (Date.now() < suppressClickUntil) return;
       if (Date.now() < this.suppressAnnotationTapUntil) return;
       const target = e.target as Element | null;
-      if (target?.closest('a, button, input, summary, details, video, audio')) {
+      if (target?.closest?.('a, button, input, summary, details, video, audio')) {
         this.cancelPendingTaps();
         return;
       }
@@ -459,6 +852,79 @@ export class EpubReaderAdapter implements ReaderEngine {
         this.tapCb(zone);
       }, 0);
       this.pendingTapTimers.add(timer);
+    };
+
+    // Capture-phase click interception for footnote pop-ups and image lightbox.
+    // Runs before foliate's own link navigation handler so footnote anchors do
+    // not navigate away, and before our bubble tap handler so image taps never
+    // trigger a page turn.
+    const handleClickCapture = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as Element | null;
+      if (!target || typeof target.closest !== 'function') return;
+      const sel = doc.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+      if (pointerDownPos) {
+        const dx = Math.abs(e.clientX - pointerDownPos.x);
+        const dy = Math.abs(e.clientY - pointerDownPos.y);
+        if (dx > 8 || dy > 8) return;
+      }
+
+      const anchorEl = target.closest('a[href]');
+      if (anchorEl && this.footnoteCb && isFootnoteReference(anchorEl, doc)) {
+        const href = anchorEl.getAttribute('href') ?? '';
+        if (href) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cancelPendingTaps();
+          this.suppressAnnotationTapUntil = Date.now() + 300;
+          const label =
+            (anchorEl.textContent ?? '').replace(/\s+/g, ' ').trim() || '注释';
+          const content = extractFootnoteContent(doc, href);
+          if (content !== null) {
+            this.footnoteCb({ label, href, content });
+          } else {
+            void this.resolveFootnoteContentAsync(doc, href, sectionIndex)
+              .then((resolved) => {
+                this.footnoteCb?.({ label, href, content: resolved });
+              })
+              .catch(() => {
+                this.footnoteCb?.({ label, href, content: '' });
+              });
+          }
+          return;
+        }
+      }
+
+      const img = target.closest('img') as HTMLImageElement | null;
+      if (img && this.imageClickCb) {
+        const rawSrc = img.currentSrc || img.getAttribute('src') || '';
+        if (rawSrc) {
+          let src = rawSrc;
+          try {
+            src = new URL(rawSrc, doc.baseURI).href;
+          } catch {
+            // keep raw src (e.g. data:/blob: URLs)
+          }
+          const rect = img.getBoundingClientRect();
+          const frameRect = (doc.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
+          e.preventDefault();
+          e.stopPropagation();
+          this.cancelPendingTaps();
+          this.suppressAnnotationTapUntil = Date.now() + 300;
+          this.imageClickCb({
+            src,
+            alt: img.getAttribute('alt') ?? img.alt ?? '',
+            rect: {
+              x: rect.left + (frameRect?.left ?? 0),
+              y: rect.top + (frameRect?.top ?? 0),
+              width: rect.width,
+              height: rect.height,
+            },
+          });
+          return;
+        }
+      }
     };
 
     // Forward keyboard shortcuts when focus is inside the EPUB iframe
@@ -589,6 +1055,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
     doc.addEventListener('pointerdown', handlePointerDown);
     doc.addEventListener('click', handleClick);
+    doc.addEventListener('click', handleClickCapture, true);
     doc.addEventListener('keydown', handleKeyDown);
     doc.addEventListener('mouseup', handleSelection);
     doc.addEventListener('touchend', handleSelection);
@@ -602,6 +1069,7 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.attachedDocs.set(doc, () => {
       doc.removeEventListener('pointerdown', handlePointerDown);
       doc.removeEventListener('click', handleClick);
+      doc.removeEventListener('click', handleClickCapture, true);
       doc.removeEventListener('keydown', handleKeyDown);
       doc.removeEventListener('mouseup', handleSelection);
       doc.removeEventListener('touchend', handleSelection);
@@ -707,13 +1175,6 @@ export class EpubReaderAdapter implements ReaderEngine {
     const renderer = this.view?.renderer;
     if (!renderer) return;
 
-    const theme = {
-      light: { bg: '#ffffff', fg: '#1c1917', link: '#a64b2a', imgFilter: 'none' },
-      sepia: { bg: '#f5ecd9', fg: '#3b2f2f', link: '#9a4122', imgFilter: 'sepia(8%)' },
-      dark: { bg: '#1b1f27', fg: '#e2e6ed', link: '#e29578', imgFilter: 'brightness(0.88)' },
-      oled: { bg: '#000000', fg: '#e5e7eb', link: '#e29578', imgFilter: 'brightness(0.85)' },
-    }[settings.theme];
-
     const setAttrIfChanged = (name: string, value: string) => {
       if (renderer.getAttribute(name) !== value) {
         renderer.setAttribute(name, value);
@@ -743,13 +1204,6 @@ export class EpubReaderAdapter implements ReaderEngine {
             ? '720px'
             : '620px';
 
-    const fontFamilyCss =
-      settings.fontFamily === 'serif'
-        ? 'font-family: "Iowan Old Style", "New York", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif !important;'
-        : settings.fontFamily === 'sans'
-          ? 'font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif !important;'
-          : '';
-
     setAttrIfChanged('flow', settings.flow);
     setAttrIfChanged('max-column-count', maxCols);
     setAttrIfChanged('max-inline-size', widthPx);
@@ -763,46 +1217,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
     // Setting `--theme-bg-color` on `:root` tells foliate-paginator's `#replaceBackground`
     // to paint the full-bleed viewport gutter in `theme.bg`, eliminating white sidebars.
-    renderer.setStyles?.(
-      `:root, html {
-         --theme-bg-color: ${theme.bg};
-         font-size: ${settings.fontSize}px !important;
-         line-height: ${settings.lineHeight} !important;
-         background: ${theme.bg} !important;
-         color: ${theme.fg} !important;
-         -webkit-font-smoothing: antialiased;
-         text-rendering: optimizeLegibility;
-         ${fontFamilyCss}
-       }
-       body {
-         background: transparent !important;
-         color: ${theme.fg} !important;
-         letter-spacing: 0.012em;
-         ${fontFamilyCss}
-       }
-       p {
-         line-height: ${settings.lineHeight} !important;
-         text-align: justify;
-         hanging-punctuation: first allow-end;
-       }
-       h1, h2, h3, h4 {
-         line-height: 1.35 !important;
-         letter-spacing: -0.01em;
-       }
-       a:link, a:visited {
-         color: ${theme.link} !important;
-         text-decoration-thickness: 1px;
-         text-underline-offset: 2px;
-       }
-       img, svg {
-         max-width: 100% !important;
-         height: auto !important;
-         filter: ${theme.imgFilter};
-       }
-       ::selection {
-         background: rgba(166, 75, 42, 0.24);
-       }`,
-    );
+    renderer.setStyles?.(buildEpubStylesCss(settings));
   }
 
   private applyAnnotationsToIndex(index: number) {
@@ -997,6 +1412,14 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.annotationClickCb = cb;
   }
 
+  onImageClick(cb: (ev: ReaderImageClickEvent) => void): void {
+    this.imageClickCb = cb;
+  }
+
+  onFootnote(cb: (ev: ReaderFootnoteEvent) => void): void {
+    this.footnoteCb = cb;
+  }
+
   onUserInteraction(cb: () => void): void {
     this.userInteractionCb = cb;
   }
@@ -1035,6 +1458,7 @@ export class EpubReaderAdapter implements ReaderEngine {
   }
 
   destroy(): void {
+    this.searchToken += 1;
     this.activePageAnim?.cancel();
     this.cancelPulse();
     this.cancelPendingTaps();
@@ -1043,6 +1467,7 @@ export class EpubReaderAdapter implements ReaderEngine {
     for (const cleanup of this.attachedDocs.values()) cleanup();
     this.attachedDocs.clear();
     this.currentDocs.clear();
+    this.toc = [];
     this.view?.close();
     this.view?.remove();
     this.view = null;
@@ -1055,6 +1480,8 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.relocateCb = null;
     this.selectCb = null;
     this.annotationClickCb = null;
+    this.imageClickCb = null;
+    this.footnoteCb = null;
     this.userInteractionCb = null;
     this.tapCb = null;
     this.keyDownCb = null;

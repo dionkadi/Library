@@ -6,11 +6,16 @@ import type {
   ReaderSettings,
   ReaderSelectionEvent,
   RelocateMeta,
+  SearchMatch,
   TocEntry,
 } from './types';
 import { configurePdfWorker } from './pdfjsSetup';
 import { themeHighlightColor } from './colors';
 import { getPdfCanvasFilter, getReaderThemeStyle } from '../features/reader/readerThemes';
+import { flattenPdfOutline, type PdfOutlineItem } from './pdfOutline';
+
+export { flattenPdfOutline } from './pdfOutline';
+export type { PdfOutlineItem } from './pdfOutline';
 
 export interface PdfAnnotationInput {
   id: string;
@@ -30,6 +35,8 @@ function prefersReducedMotion(): boolean {
 export class PdfReaderAdapter implements ReaderEngine {
   private loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
   private pdf: pdfjsLib.PDFDocumentProxy | null = null;
+  private toc: TocEntry[] = [];
+  private loadGeneration = 0;
   private pageEl: HTMLDivElement;
   private canvas: HTMLCanvasElement;
   private textLayerEl: HTMLDivElement;
@@ -128,13 +135,20 @@ export class PdfReaderAdapter implements ReaderEngine {
 
   async open(source: File | string, initialAnchor?: Anchor | null): Promise<void> {
     configurePdfWorker();
+    const generation = ++this.loadGeneration;
     const params =
       typeof source === 'string'
         ? { url: source, rangeChunkSize: 131072, disableAutoFetch: true, disableStream: false }
         : { data: new Uint8Array(await source.arrayBuffer()) };
     this.loadingTask = pdfjsLib.getDocument(params);
-    this.pdf = await this.loadingTask.promise;
-    this.pageCount = this.pdf.numPages;
+    const pdf = await this.loadingTask.promise;
+    if (generation !== this.loadGeneration) return;
+    this.pdf = pdf;
+    this.pageCount = pdf.numPages;
+    this.toc = [];
+    const outlinePromise = this.loadOutlineToc(generation).catch(() => {
+      if (generation === this.loadGeneration) this.toc = [];
+    });
     // Start directly on the saved page so we never briefly report page 1 (0%)
     // for a book the reader had already progressed through.
     const startPage =
@@ -142,9 +156,85 @@ export class PdfReaderAdapter implements ReaderEngine {
         ? Math.min(initialAnchor.page, this.pageCount)
         : 1;
     await this.renderPage(startPage, 0);
+    // Await outline resolution inside open() so `getToc()` immediately returns
+    // the real PDF outline when called right after open resolves.
+    await outlinePromise;
   }
 
-  getToc(): TocEntry[] {
+  private async resolveDestToPage(dest: unknown): Promise<number | null> {
+    const pdf = this.pdf;
+    if (!pdf || dest === undefined || dest === null) return null;
+    try {
+      let resolved: unknown = dest;
+      if (typeof dest === 'string') {
+        if (typeof pdf.getDestination !== 'function') return null;
+        resolved = await pdf.getDestination(dest);
+      }
+      if (!Array.isArray(resolved) || resolved.length === 0) return null;
+      const first = resolved[0];
+      let pageIndex: number | null = null;
+      if (typeof first === 'number' && Number.isFinite(first)) {
+        pageIndex = first;
+      } else if (first && typeof first === 'object' && typeof pdf.getPageIndex === 'function') {
+        pageIndex = await pdf.getPageIndex(
+          first as Parameters<pdfjsLib.PDFDocumentProxy['getPageIndex']>[0],
+        );
+      }
+      if (typeof pageIndex !== 'number' || !Number.isFinite(pageIndex)) return null;
+      const page = Math.floor(pageIndex) + 1;
+      if (page < 1 || page > this.pageCount) return null;
+      return page;
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadOutlineToc(generation: number): Promise<void> {
+    const isAlive = () => generation === this.loadGeneration && this.pdf !== null;
+    const pdf = this.pdf;
+    if (!pdf || typeof pdf.getOutline !== 'function') {
+      if (isAlive()) this.toc = [];
+      return;
+    }
+    let raw: PdfOutlineItem[] | null = null;
+    try {
+      raw = (await pdf.getOutline()) as PdfOutlineItem[] | null;
+    } catch {
+      raw = null;
+    }
+    if (!isAlive()) return;
+    if (!raw || raw.length === 0) {
+      this.toc = [];
+      return;
+    }
+
+    const resolvedPages = new Map<unknown, number | null>();
+    const walk = async (items: PdfOutlineItem[]) => {
+      for (const item of items) {
+        if (!isAlive()) return;
+        if (!item) continue;
+        if (item.dest !== undefined && item.dest !== null && !resolvedPages.has(item.dest)) {
+          const page = await this.resolveDestToPage(item.dest);
+          if (!isAlive()) return;
+          resolvedPages.set(item.dest, page);
+        }
+        if (Array.isArray(item.items) && item.items.length > 0) {
+          await walk(item.items);
+          if (!isAlive()) return;
+        }
+      }
+    };
+    await walk(raw);
+    if (!isAlive()) return;
+
+    const entries = flattenPdfOutline(
+      raw,
+      (dest) => resolvedPages.get(dest) ?? null,
+    );
+    this.toc = entries.length > 0 ? entries : [];
+  }
+
+  private buildFallbackToc(): TocEntry[] {
     if (this.pageCount <= 0) return [];
     const step = this.pageCount > 40 ? Math.ceil(this.pageCount / 25) : 1;
     const entries: TocEntry[] = [];
@@ -154,12 +244,85 @@ export class PdfReaderAdapter implements ReaderEngine {
     return entries;
   }
 
+  getToc(): TocEntry[] {
+    if (this.toc.length > 0) return this.toc;
+    return this.buildFallbackToc();
+  }
+
+  async goToPage(page: number): Promise<void> {
+    if (!Number.isFinite(page) || this.pageCount <= 0) return;
+    const target = Math.max(1, Math.min(this.pageCount, Math.floor(page)));
+    const dir: 1 | -1 | 0 =
+      target > this.currentPage ? 1 : target < this.currentPage ? -1 : 0;
+    await this.renderPage(target, dir);
+  }
+
   async goToHref(href: string): Promise<void> {
+    let raw: number | null = null;
     if (href.startsWith('page:')) {
-      const p = Number(href.slice(5));
-      if (Number.isFinite(p) && p >= 1 && p <= this.pageCount) {
-        const dir: 1 | -1 | 0 = p > this.currentPage ? 1 : p < this.currentPage ? -1 : 0;
-        await this.renderPage(p, dir);
+      raw = Number(href.slice(5));
+    } else if (href.startsWith('#page=')) {
+      raw = Number(href.slice(6));
+    }
+    if (raw !== null && Number.isFinite(raw) && raw >= 1 && raw <= this.pageCount) {
+      const dir: 1 | -1 | 0 = raw > this.currentPage ? 1 : raw < this.currentPage ? -1 : 0;
+      await this.renderPage(raw, dir);
+    }
+  }
+
+  async *search(query: string, signal?: AbortSignal): AsyncGenerator<SearchMatch> {
+    const pdf = this.pdf;
+    const q = query.trim();
+    if (!pdf || !q || this.pageCount <= 0) return;
+    const needle = q.toLocaleLowerCase();
+
+    for (let p = 1; p <= this.pageCount; p++) {
+      if (signal?.aborted) return;
+      let text = '';
+      try {
+        const page = await pdf.getPage(p);
+        if (typeof page.getTextContent !== 'function') continue;
+        const content = await page.getTextContent();
+        const items = (content?.items ?? []) as Array<{ str?: string; hasEOL?: boolean }>;
+        let buf = '';
+        for (const item of items) {
+          if (typeof item.str === 'string') buf += item.str;
+          if (item.hasEOL) buf += '\n';
+        }
+        text = buf;
+      } catch (err) {
+        console.warn('PDF text extraction failed on page', p, err);
+        continue;
+      }
+      if (signal?.aborted) return;
+      const haystack = text.toLocaleLowerCase();
+      if (!haystack.includes(needle)) continue;
+
+      let from = 0;
+      let matchIndex = 0;
+      while (true) {
+        if (signal?.aborted) return;
+        const pos = haystack.indexOf(needle, from);
+        if (pos === -1) break;
+        const ctxStart = Math.max(0, pos - 40);
+        const ctxEnd = Math.min(text.length, pos + q.length + 40);
+        let prefix = text.slice(ctxStart, pos).replace(/\s+/g, ' ');
+        if (ctxStart > 0) prefix = `…${prefix.trimStart()}`;
+        let suffix = text.slice(pos + q.length, ctxEnd).replace(/\s+/g, ' ');
+        if (ctxEnd < text.length) suffix = `${suffix.trimEnd()}…`;
+        const matchText = text.slice(pos, pos + q.length);
+        yield {
+          id: `pdf:${p}:${matchIndex}`,
+          page: p,
+          href: `page:${p}`,
+          label: `第 ${p} 页`,
+          excerpt: `${prefix}${matchText}${suffix}`,
+          prefix,
+          match: matchText,
+          suffix,
+        };
+        matchIndex += 1;
+        from = pos + Math.max(1, q.length);
       }
     }
   }
@@ -515,6 +678,7 @@ export class PdfReaderAdapter implements ReaderEngine {
   }
 
   destroy(): void {
+    this.loadGeneration++;
     this.renderGeneration++;
     this.activePageAnim?.cancel();
     this.clearHighlightListeners();
@@ -525,6 +689,7 @@ export class PdfReaderAdapter implements ReaderEngine {
     void this.loadingTask?.destroy();
     this.loadingTask = null;
     this.pdf = null;
+    this.toc = [];
     this.annotationClickCb = null;
     this.pageEl.remove();
   }

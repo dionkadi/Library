@@ -12,6 +12,7 @@ export interface ReaderSettings {
   columns?: 'auto' | 1 | 2;
   pageAnimation?: 'flip' | 'slide' | 'fade' | 'none';
   keepAwake?: boolean;
+  textAlign?: 'justify' | 'left';
 }
 
 export interface TocEntry {
@@ -44,6 +45,30 @@ export interface AnnotationScreenRect {
   height: number;
 }
 
+export interface SearchMatch {
+  id: string;
+  excerpt: string;
+  prefix?: string;
+  match?: string;
+  suffix?: string;
+  cfi?: string;
+  href?: string;
+  page?: number;
+  label?: string;
+}
+
+export interface ReaderImageClickEvent {
+  src: string;
+  alt: string;
+  rect: AnnotationScreenRect;
+}
+
+export interface ReaderFootnoteEvent {
+  label: string;
+  href: string;
+  content: string;
+}
+
 export interface ReaderAction {
   id: string;
   label: string;
@@ -65,7 +90,10 @@ export interface ReaderEngine {
   goTo(anchor: Anchor): Promise<void>;
   goToHref?(href: string): Promise<void>;
   goToFraction?(fraction: number): Promise<void>;
+  goToPage?(page: number): Promise<void>;
   getToc?(): TocEntry[];
+  search?(query: string, signal?: AbortSignal): AsyncGenerator<SearchMatch>;
+  clearSearch?(): void;
   next(): Promise<void>;
   prev(): Promise<void>;
   applySettings(settings: ReaderSettings): void;
@@ -75,6 +103,8 @@ export interface ReaderEngine {
   onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void;
   onSelect(cb: (ev: ReaderSelectionEvent) => void): void;
   onAnnotationClick?(cb: (id: string, rect: AnnotationScreenRect) => void): void;
+  onImageClick?(cb: (ev: ReaderImageClickEvent) => void): void;
+  onFootnote?(cb: (ev: ReaderFootnoteEvent) => void): void;
   onUserInteraction?(cb: () => void): void;
   pulseAnnotation?(id: string): void;
   clearAnnotationPulse?(): void;

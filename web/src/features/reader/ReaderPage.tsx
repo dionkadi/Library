@@ -16,13 +16,18 @@ import type {
   Anchor,
   AnnotationScreenRect,
   ReaderEngine,
+  ReaderFootnoteEvent,
   ReaderSelectionEvent,
   ReaderSettings,
+  SearchMatch,
   TocEntry,
 } from '../../engine/types';
 import { SelectionPopover } from './SelectionPopover';
 import { HighlightEditPopover } from './HighlightEditPopover';
 import { SyncBanner } from './SyncBanner';
+import { InBookSearchDrawer } from './InBookSearchDrawer';
+import { FootnoteModal } from './FootnoteModal';
+import { ImageLightbox } from './ImageLightbox';
 import { THEME_STYLES } from './readerThemes';
 import { flushPendingProgress, shouldShowRemoteSyncBanner } from './readerLifecycle';
 import {
@@ -68,6 +73,7 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   columns: 'auto',
   pageAnimation: 'flip',
   keepAwake: false,
+  textAlign: 'justify',
 };
 
 function isCoarsePointerDevice(): boolean {
@@ -190,6 +196,11 @@ export function ReaderPage({
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [footnote, setFootnote] = useState<ReaderFootnoteEvent | null>(null);
+  const [imageLightbox, setImageLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [pdfPage, setPdfPage] = useState(1);
+  const [pdfPageCount, setPdfPageCount] = useState(0);
   const [bookNotes, setBookNotes] = useState<LocalBookNote[]>([]);
   const [settings, setSettings] = useState<ReaderSettings>(() => loadReaderSettings());
   const [selection, setSelection] = useState<ReaderSelectionEvent | null>(null);
@@ -311,19 +322,49 @@ export function ReaderPage({
     }
   }, [resumeProgressTracking]);
 
+  const openSearch = useCallback(() => {
+    setTocOpen(false);
+    setSettingsOpen(false);
+    setNotesOpen(false);
+    setSearchOpen(true);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const closeFootnote = useCallback(() => setFootnote(null), []);
+  const closeLightbox = useCallback(() => setImageLightbox(null), []);
+
+  const modalOpenRef = useRef(false);
+  useEffect(() => {
+    modalOpenRef.current = footnote !== null || imageLightbox !== null;
+  }, [footnote, imageLightbox]);
+
+  useEffect(() => {
+    if (!searchOpen) engineRef.current?.clearSearch?.();
+  }, [searchOpen]);
+
   const handleReaderKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Footnote modal and image lightbox own all keyboard interaction
+      // (including Escape) and must not let page-turn keys reach the reader.
+      if (modalOpenRef.current) return;
+
       const target = e.target as HTMLElement | null;
-      if (
+      const typing =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+          target.isContentEditable);
+      if (typing) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        openSearch();
         return;
       }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       resumeProgressTracking();
 
       const isPaginated =
@@ -354,16 +395,22 @@ export function ReaderPage({
         setTocOpen((v) => !v);
         setSettingsOpen(false);
         setNotesOpen(false);
+        setSearchOpen(false);
       } else if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
         setSettingsOpen((v) => !v);
         setTocOpen(false);
         setNotesOpen(false);
+        setSearchOpen(false);
       } else if (e.key === 'n' || e.key === 'N') {
         e.preventDefault();
         setNotesOpen((v) => !v);
         setTocOpen(false);
         setSettingsOpen(false);
+        setSearchOpen(false);
+      } else if (e.key === '/') {
+        e.preventDefault();
+        openSearch();
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         setChromeVisible((v) => !v);
@@ -378,11 +425,14 @@ export function ReaderPage({
         setTocOpen(false);
         setSettingsOpen(false);
         setNotesOpen(false);
+        setSearchOpen(false);
+        setFootnote(null);
+        setImageLightbox(null);
         setSelection(null);
         engineRef.current?.clearSelection?.();
       }
     },
-    [triggerPageTurn, updateSettings, resumeProgressTracking],
+    [triggerPageTurn, updateSettings, resumeProgressTracking, openSearch],
   );
 
   const rememberReturnSpot = useCallback(() => {
@@ -401,6 +451,11 @@ export function ReaderPage({
       if (!bookId || !mountRef.current) return;
       setLoading(true);
       setError(null);
+      setSearchOpen(false);
+      setFootnote(null);
+      setImageLightbox(null);
+      setPdfPage(1);
+      setPdfPageCount(0);
       progressDirtyRef.current = false;
       progressSuppressionRef.current = createProgressSuppressionState(false);
       if (progressTimerRef.current !== null) {
@@ -477,6 +532,8 @@ export function ReaderPage({
           if (meta?.chapterLabel !== undefined) setChapterLabel(meta.chapterLabel);
           if (meta?.chapterHref !== undefined) setChapterHref(meta.chapterHref);
           if (typeof meta?.columnCount === 'number') setColumnCount(meta.columnCount);
+          if (typeof meta?.page === 'number') setPdfPage(meta.page);
+          if (typeof meta?.pageCount === 'number') setPdfPageCount(meta.pageCount);
 
           // While a note deep-link's initial open() is settling, only update
           // visual state. Do not touch saved-progress refs/timer/session until
@@ -530,6 +587,24 @@ export function ReaderPage({
           adapter.clearSelection?.();
           setSettingsOpen(false);
           setHighlightEdit({ noteId: id, rect });
+        });
+
+        adapter.onImageClick?.((ev) => {
+          setHighlightEdit(null);
+          setSettingsOpen(false);
+          setSelection(null);
+          selectionRef.current = null;
+          adapter.clearSelection?.();
+          setImageLightbox({ src: ev.src, alt: ev.alt });
+        });
+
+        adapter.onFootnote?.((ev) => {
+          setHighlightEdit(null);
+          setSettingsOpen(false);
+          setSelection(null);
+          selectionRef.current = null;
+          adapter.clearSelection?.();
+          setFootnote(ev);
         });
 
         adapter.onUserInteraction?.(() => resumeProgressTracking());
@@ -927,19 +1002,71 @@ export function ReaderPage({
     setTocOpen((v) => !v);
     setSettingsOpen(false);
     setNotesOpen(false);
+    setSearchOpen(false);
   }, []);
 
   const toggleSettings = useCallback(() => {
     setSettingsOpen((v) => !v);
     setNotesOpen(false);
     setTocOpen(false);
+    setSearchOpen(false);
   }, []);
 
   const toggleNotes = useCallback(() => {
     setNotesOpen((v) => !v);
     setSettingsOpen(false);
     setTocOpen(false);
+    setSearchOpen(false);
   }, []);
+
+  const toggleSearch = useCallback(() => {
+    setSearchOpen((v) => !v);
+    setSettingsOpen(false);
+    setTocOpen(false);
+    setNotesOpen(false);
+  }, []);
+
+  const searchInBook = useCallback((query: string, signal: AbortSignal) => {
+    const engine = engineRef.current;
+    if (!engine?.search) return null;
+    return engine.search(query, signal);
+  }, []);
+
+  const handleSearchSelect = useCallback(
+    (match: SearchMatch) => {
+      rememberReturnSpot();
+      resumeProgressTracking();
+      const engine = engineRef.current;
+      setSearchOpen(false);
+      if (!engine) return;
+      if (bookFormatRef.current === 'pdf' && match.page != null) {
+        if (engine.goToPage) void engine.goToPage(match.page);
+        else if (match.href) void engine.goToHref?.(match.href);
+        return;
+      }
+      if (match.cfi) {
+        void engine.goToHref?.(match.cfi);
+      } else if (match.href) {
+        void engine.goToHref?.(match.href);
+      } else if (match.page != null) {
+        void engine.goToPage?.(match.page);
+      }
+    },
+    [rememberReturnSpot, resumeProgressTracking],
+  );
+
+  const handleJumpToPage = useCallback(
+    (page: number) => {
+      rememberReturnSpot();
+      resumeProgressTracking();
+      const engine = engineRef.current;
+      if (!engine) return;
+      if (engine.goToPage) void engine.goToPage(page);
+      else void engine.goToHref?.(`page:${page}`);
+      setSettingsOpen(false);
+    },
+    [rememberReturnSpot, resumeProgressTracking],
+  );
 
   const handleTocSelect = useCallback(
     (href: string) => {
@@ -1031,9 +1158,14 @@ export function ReaderPage({
         bookFormat={bookFormat}
         settings={settings}
         settingsOpen={settingsOpen}
+        searchOpen={searchOpen}
+        pdfPage={pdfPage}
+        pdfPageCount={pdfPageCount}
+        onJumpToPage={handleJumpToPage}
         onToggleToc={toggleToc}
         onToggleSettings={toggleSettings}
         onToggleNotes={toggleNotes}
+        onToggleSearch={toggleSearch}
         onCloseSettings={closeSettings}
         onUpdateSettings={updateSettings}
       />
@@ -1286,6 +1418,31 @@ export function ReaderPage({
           onUpdateNote={handleUpdateNote}
           onDeleteNote={handleDeleteNote}
           onClose={closeNotes}
+        />
+      )}
+
+      {/* Right Slide-Over In-Book Search Drawer */}
+      {searchOpen && (
+        <InBookSearchDrawer
+          theme={theme}
+          bookTitle={bookTitle}
+          search={searchInBook}
+          onSelect={handleSearchSelect}
+          onClose={closeSearch}
+        />
+      )}
+
+      {/* Pop-Up Footnote Card */}
+      {footnote && (
+        <FootnoteModal footnote={footnote} theme={theme} onClose={closeFootnote} />
+      )}
+
+      {/* Fullscreen Image Lightbox */}
+      {imageLightbox && (
+        <ImageLightbox
+          src={imageLightbox.src}
+          alt={imageLightbox.alt}
+          onClose={closeLightbox}
         />
       )}
 

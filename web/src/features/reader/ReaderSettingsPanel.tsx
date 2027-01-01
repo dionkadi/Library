@@ -240,6 +240,38 @@ const ReaderSettingsBody = memo(function ReaderSettingsBody({
 
           <div className="mb-3 flex items-center justify-between">
             <span className="text-xs" style={{ color: theme.muted }}>
+              段落对齐
+            </span>
+            <div
+              className="grid grid-cols-2 gap-1 rounded-lg p-0.5 text-[11px]"
+              style={{ backgroundColor: theme.panelSurface }}
+            >
+              {(
+                [
+                  { id: 'justify', label: '两端对齐' },
+                  { id: 'left', label: '左对齐' },
+                ] as const
+              ).map((a) => {
+                const selected = (settings.textAlign ?? 'justify') === a.id;
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => onUpdate({ textAlign: a.id })}
+                    className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
+                      selected ? 'shadow-2xs' : ''
+                    }`}
+                    style={selected ? activePillStyle : { color: theme.muted }}
+                  >
+                    {a.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-xs" style={{ color: theme.muted }}>
               翻页方式
             </span>
             <div
