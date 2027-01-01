@@ -154,6 +154,7 @@ export function ReaderPage({
   const bookFormatRef = useRef<'epub' | 'pdf'>('epub');
   const pageFlipRef = useRef<PageFlipHandle | null>(null);
   const lastTurnAtRef = useRef(0);
+  const lastPdfWheelAtRef = useRef(0);
   const touchDragRef = useRef<{
     startX: number;
     startY: number;
@@ -199,6 +200,20 @@ export function ReaderPage({
     };
   }, [settings.theme]);
 
+  const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      settingsRef.current = next;
+      try {
+        localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+  }, []);
+
   const triggerPageTurn = useCallback((dir: 1 | -1, opts?: { instant?: boolean }) => {
     const cur = settingsRef.current;
     const anim = cur.pageAnimation ?? 'flip';
@@ -220,19 +235,78 @@ export function ReaderPage({
     }
   }, []);
 
-  function updateSettings(patch: Partial<ReaderSettings>) {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      settingsRef.current = next;
-      try {
-        localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage quota errors
+  const handleReaderKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
       }
-      engineRef.current?.applySettings(next);
-      return next;
-    });
-  }
+
+      const isPaginated =
+        settingsRef.current.flow === 'paginated' || bookFormatRef.current === 'pdf';
+
+      if (
+        e.key === 'ArrowRight' ||
+        e.key === 'PageDown' ||
+        e.key === 'j' ||
+        e.key === 'J' ||
+        (e.key === ' ' && !e.shiftKey) ||
+        (e.key === 'ArrowDown' && isPaginated)
+      ) {
+        e.preventDefault();
+        triggerPageTurn(1, { instant: e.repeat });
+      } else if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'PageUp' ||
+        e.key === 'k' ||
+        e.key === 'K' ||
+        (e.key === ' ' && e.shiftKey) ||
+        (e.key === 'ArrowUp' && isPaginated)
+      ) {
+        e.preventDefault();
+        triggerPageTurn(-1, { instant: e.repeat });
+      } else if (e.key === 't' || e.key === 'T') {
+        e.preventDefault();
+        setTocOpen((v) => !v);
+        setSettingsOpen(false);
+        setNotesOpen(false);
+      } else if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+        setTocOpen(false);
+        setNotesOpen(false);
+      } else if (e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        setNotesOpen((v) => !v);
+        setTocOpen(false);
+        setSettingsOpen(false);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        setChromeVisible((v) => !v);
+        setSettingsOpen(false);
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        updateSettings({ fontSize: Math.min(28, settingsRef.current.fontSize + 1) });
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        updateSettings({ fontSize: Math.max(12, settingsRef.current.fontSize - 1) });
+      } else if (e.key === 'Escape') {
+        setTocOpen(false);
+        setSettingsOpen(false);
+        setNotesOpen(false);
+        setSelection(null);
+        engineRef.current?.clearSelection?.();
+      }
+    },
+    [triggerPageTurn, updateSettings],
+  );
 
   function rememberReturnSpot() {
     if (latestAnchorRef.current) {
@@ -329,6 +403,34 @@ export function ReaderPage({
           }
         });
 
+        adapter.onKeyDown?.((ev) => handleReaderKeyDown(ev));
+
+        adapter.onSwipe?.((ev) => {
+          const anim = settingsRef.current.pageAnimation ?? 'flip';
+          if (ev.phase === 'move') {
+            if (anim === 'flip') {
+              pageFlipRef.current?.updateDrag(ev.dx, ev.viewportWidth);
+            }
+          } else if (ev.phase === 'end') {
+            const dir = ev.commitDir ?? 0;
+            if (anim === 'flip') {
+              pageFlipRef.current?.finishDrag(dir, ev.dx, ev.viewportWidth);
+            }
+            if (dir !== 0) {
+              setSettingsOpen(false);
+              if (dir === 1) void adapter.next();
+              else void adapter.prev();
+            }
+          } else if (ev.phase === 'cancel') {
+            pageFlipRef.current?.cancel();
+          }
+        });
+
+        adapter.onWheelTurn?.((dir) => {
+          setSettingsOpen(false);
+          triggerPageTurn(dir);
+        });
+
         let initialAnchor: Anchor | null = null;
         if (userBook.progress_anchor_json) {
           try {
@@ -387,23 +489,7 @@ export function ReaderPage({
     }
     void boot();
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-        return;
-      }
-      if (e.key === 'ArrowRight' || e.key === ' ') {
-        e.preventDefault();
-        triggerPageTurn(1, { instant: e.repeat });
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        triggerPageTurn(-1, { instant: e.repeat });
-      } else if (e.key === 'Escape') {
-        setTocOpen(false);
-        setSettingsOpen(false);
-        setNotesOpen(false);
-        setSelection(null);
-      }
-    };
+    const onKeyDown = (e: KeyboardEvent) => handleReaderKeyDown(e);
     const onVisibility = () => {
       const visible = document.visibilityState === 'visible';
       trackerRef.current?.onVisibilityChange(visible);
@@ -453,7 +539,7 @@ export function ReaderPage({
       engineRef.current?.destroy();
       engineRef.current = null;
     };
-  }, [bookId, syncEngine, runSync, triggerPageTurn]);
+  }, [bookId, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown]);
 
   async function handleHighlight(color: string, noteMarkdown = '') {
     if (!bookId || !selection) return;
@@ -794,6 +880,8 @@ export function ReaderPage({
     >
       {/* Balanced 3-Column Floating Top Chrome */}
       <header
+        data-testid="reader-header"
+        data-visible={chromeVisible ? 'true' : 'false'}
         className="fixed inset-x-0 top-0 z-30 grid min-h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 backdrop-blur-md sm:gap-3 sm:px-5"
         style={{
           backgroundColor: theme.chromeBg,
@@ -822,7 +910,7 @@ export function ReaderPage({
               setNotesOpen(false);
             }}
             aria-label="目录"
-            title="目录"
+            title="目录 (T)"
             className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
           >
             <List className="h-4 w-4" />
@@ -852,7 +940,7 @@ export function ReaderPage({
               setTocOpen(false);
             }}
             aria-label="排版与主题设置"
-            title="排版与主题"
+            title="排版与主题 (S)"
             className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
           >
             <Type className="h-4 w-4" />
@@ -867,7 +955,7 @@ export function ReaderPage({
               setTocOpen(false);
             }}
             aria-label="本书笔记"
-            title="本书笔记"
+            title="本书笔记 (N)"
             className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
           >
             <NotebookPen className="h-4 w-4" />
@@ -881,6 +969,7 @@ export function ReaderPage({
           {/* Desktop Origin-Aware Typography & Animation Popover */}
           {settingsOpen && (
             <div
+              data-testid="reader-settings-panel"
               className="popover-surface absolute right-0 top-11 z-40 hidden w-80 rounded-2xl border border-stone-900/12 bg-white p-4 text-[#1C1917] shadow-2xl shadow-black/20 sm:block"
               style={{ transformOrigin: 'top right' }}
             >
@@ -910,6 +999,7 @@ export function ReaderPage({
           }}
         >
           <div
+            data-testid="reader-settings-sheet"
             className="sheet-surface max-h-[82dvh] w-full overflow-y-auto rounded-t-3xl bg-white px-5 pt-3 text-[#1C1917] shadow-2xl"
             style={{ paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))' }}
           >
@@ -933,6 +1023,18 @@ export function ReaderPage({
       {/* Full-Bleed Reading Viewport */}
       <div
         className="relative flex-1 overflow-auto"
+        onWheel={(e) => {
+          if (bookFormat !== 'pdf' || e.ctrlKey || e.metaKey) return;
+          const absX = Math.abs(e.deltaX);
+          const absY = Math.abs(e.deltaY);
+          const primary = absX > absY ? e.deltaX : e.deltaY;
+          if (Math.abs(primary) < 36) return;
+          const now = Date.now();
+          if (now - lastPdfWheelAtRef.current < 420) return;
+          lastPdfWheelAtRef.current = now;
+          setSettingsOpen(false);
+          triggerPageTurn(primary > 0 ? 1 : -1);
+        }}
         onTouchStart={(e) => {
           if (bookFormat !== 'pdf' || e.touches.length !== 1 || selectionRef.current) return;
           const t = e.touches[0];
@@ -998,14 +1100,22 @@ export function ReaderPage({
           touchDragRef.current = null;
         }}
       >
+        <div ref={mountRef} className="h-full w-full select-text" />
+
         {loading && (
-          <div className="flex h-full flex-col items-center justify-center gap-2.5 text-xs opacity-75">
+          <div
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 text-xs opacity-90"
+            style={{ backgroundColor: theme.bg }}
+          >
             <Loader2 className="h-5 w-5 animate-spin text-[#A64B2A]" />
             <span>正在打开电子书…</span>
           </div>
         )}
         {error && (
-          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+          <div
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 p-6 text-center"
+            style={{ backgroundColor: theme.bg }}
+          >
             <p className="text-sm font-medium text-rose-500">{error}</p>
             <Link
               to="/"
@@ -1015,7 +1125,6 @@ export function ReaderPage({
             </Link>
           </div>
         )}
-        <div ref={mountRef} className="h-full w-full select-text" />
 
         {/* Optical GPU Paper-Peel Overlay (WAAPI + Live Touch Drag Handoff) */}
         <PageFlipOverlay
@@ -1174,7 +1283,7 @@ export function ReaderPage({
             if (e.target === e.currentTarget) setTocOpen(false);
           }}
         >
-          <aside className="drawer-surface-left flex h-full w-full max-w-xs flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl sm:max-w-sm">
+          <aside data-testid="reader-toc-drawer" className="drawer-surface-left flex h-full w-full max-w-xs flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl sm:max-w-sm">
             <div className="flex items-center justify-between border-b border-stone-900/[0.08] px-5 py-4">
               <div className="min-w-0">
                 <h2 className="font-editorial truncate text-base font-semibold">目录</h2>
@@ -1239,7 +1348,7 @@ export function ReaderPage({
             if (e.target === e.currentTarget) setNotesOpen(false);
           }}
         >
-          <aside className="drawer-surface flex h-full w-full max-w-sm flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl">
+          <aside data-testid="reader-notes-drawer" className="drawer-surface flex h-full w-full max-w-sm flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl">
             <div className="flex items-center justify-between border-b border-stone-900/[0.08] px-5 py-4">
               <div>
                 <h2 className="font-editorial text-base font-semibold">本书划线与笔记</h2>

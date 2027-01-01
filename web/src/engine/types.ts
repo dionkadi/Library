@@ -44,6 +44,14 @@ export interface ReaderAction {
   onTrigger: (ctx: { bookId: string; quote: string; anchor: Anchor }) => void;
 }
 
+export interface ReaderSwipeEvent {
+  phase: 'move' | 'end' | 'cancel';
+  dx: number;
+  vx: number;
+  viewportWidth: number;
+  commitDir?: 1 | -1 | 0;
+}
+
 export interface ReaderEngine {
   open(source: File | string, initialAnchor?: Anchor | null): Promise<void>;
   goTo(anchor: Anchor): Promise<void>;
@@ -59,6 +67,9 @@ export interface ReaderEngine {
   onRelocate(cb: (anchor: Anchor, percentage: number, meta?: RelocateMeta) => void): void;
   onSelect(cb: (ev: ReaderSelectionEvent) => void): void;
   onTap?(cb: (zone: 'left' | 'center' | 'right') => void): void;
+  onKeyDown?(cb: (ev: KeyboardEvent) => void): void;
+  onSwipe?(cb: (ev: ReaderSwipeEvent) => void): void;
+  onWheelTurn?(cb: (dir: 1 | -1) => void): void;
   clearSelection?(): void;
   destroy(): void;
 }

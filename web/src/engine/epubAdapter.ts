@@ -6,6 +6,7 @@ import type {
   ReaderEngine,
   ReaderSettings,
   ReaderSelectionEvent,
+  ReaderSwipeEvent,
   RelocateMeta,
   TocEntry,
 } from './types';
@@ -13,6 +14,11 @@ import { findQuoteOffsets } from './cfiFallback';
 import { themeHighlightColor } from './colors';
 import { rangeFromTextOffsets } from './textRange';
 import { convertXhtmlToHtml } from './xhtmlToHtml';
+import {
+  acquireIframeSrcdocBridge,
+  registerIframeSrcdoc,
+  unregisterIframeSrcdoc,
+} from './iframeSrcdocBridge';
 
 export interface EpubAnnotationInput {
   id: string;
@@ -62,13 +68,22 @@ export class EpubReaderAdapter implements ReaderEngine {
   private settings: ReaderSettings | null = null;
   private lastTurnDirection: 1 | -1 | 0 = 0;
   private activePageAnim: Animation | null = null;
+  private releaseSrcdocBridge: (() => void) | null = null;
+  private boundSrcdocUrls = new Set<string>();
   private relocateCb: ((anchor: Anchor, percentage: number, meta?: RelocateMeta) => void) | null = null;
   private selectCb: ((ev: ReaderSelectionEvent) => void) | null = null;
   private tapCb: ((zone: 'left' | 'center' | 'right') => void) | null = null;
+  private keyDownCb: ((ev: KeyboardEvent) => void) | null = null;
+  private swipeCb: ((ev: ReaderSwipeEvent) => void) | null = null;
+  private wheelTurnCb: ((dir: 1 | -1) => void) | null = null;
+  private lastWheelTurnAt = 0;
 
   constructor(private readonly mountTo: HTMLElement) {}
 
   async open(source: File | string, initialAnchor?: Anchor | null): Promise<void> {
+    this.releaseSrcdocBridge?.();
+    this.releaseSrcdocBridge = acquireIframeSrcdocBridge();
+
     const view = document.createElement('foliate-view') as View;
     view.style.width = '100%';
     view.style.height = '100%';
@@ -151,24 +166,93 @@ export class EpubReaderAdapter implements ReaderEngine {
 
     await view.open(source);
 
-    // Rewrite `application/xhtml+xml` chapter blobs to `text/html; charset=utf-8` before
-    // foliate-js creates blob URLs. Mobile browsers (iOS Safari / WKWebView / Quark / UC)
-    // often refuse to render `application/xhtml+xml` blob URLs inside sandboxed iframes
-    // and instead pop up a `.xhtml` file download dialog.
-    const bookWithTransform = view.book as unknown as { transformTarget?: EventTarget } | undefined;
-    bookWithTransform?.transformTarget?.addEventListener('data', (ev: Event) => {
+    // Guard upstream foliate-paginator `render()` against firing from ResizeObserver
+    // during the 1-frame window while `iframe.srcdoc` is parsing and `doc.documentElement`
+    // is momentarily null (which otherwise throws getComputedStyle(null) in #replaceBackground).
+    const rendererGuard = view.renderer as unknown as {
+      render?: () => void;
+      getContents?: () => Array<{ doc?: Document | null }>;
+    } | undefined;
+    if (rendererGuard?.render) {
+      const origRender = rendererGuard.render.bind(rendererGuard);
+      rendererGuard.render = () => {
+        const doc = rendererGuard.getContents?.()[0]?.doc;
+        if (doc && (!doc.documentElement || !doc.defaultView)) return;
+        origRender();
+      };
+    }
+
+    // Eliminate `iframe.src = "blob:..."` frame navigations completely so mobile browsers
+    // (iOS Safari, WKWebView, Quark, UC, WeChat) never pop up `.xhtml` / `.html` downloads:
+    // 1. Transform chapter XHTML/HTML strings into clean standards-mode HTML5 via `transformTarget`.
+    // 2. Capture the chapter HTML by section href and register it with `iframeSrcdocBridge`
+    //    when `section.load()` resolves its blob URL, so foliate's `iframe.src = url` writes
+    //    directly to `iframe.srcdoc` instead of navigating to a blob URL.
+    const chapterHtmlByHref = new Map<string, Promise<string>>();
+    const bookAny = view.book as unknown as {
+      transformTarget?: EventTarget;
+      sections?: Array<{
+        id: string;
+        load: () => Promise<string>;
+        unload?: () => void;
+      }>;
+    } | undefined;
+
+    bookAny?.transformTarget?.addEventListener('data', (ev: Event) => {
       const detail = (ev as CustomEvent<{ data: unknown; type: unknown; name?: string }>).detail;
       if (!detail) return;
       const mime = typeof detail.type === 'string' ? detail.type.toLowerCase() : '';
-      if (mime === 'application/xhtml+xml' || mime.startsWith('application/xhtml+xml;')) {
-        detail.type = 'text/html; charset=utf-8';
-        detail.data = Promise.resolve(detail.data).then(async (raw) => {
-          if (typeof raw === 'string') return convertXhtmlToHtml(raw);
-          if (raw instanceof Blob) return convertXhtmlToHtml(await raw.text());
-          return raw;
-        });
+      const isXhtml = mime === 'application/xhtml+xml' || mime.startsWith('application/xhtml+xml;');
+      const isHtml = mime === 'text/html' || mime.startsWith('text/html;');
+      if (!isXhtml && !isHtml) return;
+
+      const htmlPromise = Promise.resolve(detail.data).then(async (raw) => {
+        const text = typeof raw === 'string' ? raw : raw instanceof Blob ? await raw.text() : '';
+        if (!text) return '';
+        return isXhtml ? convertXhtmlToHtml(text) : text.replace(/<script[\s\S]*?<\/script>/gi, '');
+      });
+
+      if (detail.name) {
+        chapterHtmlByHref.set(detail.name, htmlPromise);
       }
+      detail.type = 'text/html; charset=utf-8';
+      detail.data = htmlPromise;
     });
+
+    if (bookAny?.sections) {
+      for (const section of bookAny.sections) {
+        const origLoad = section.load.bind(section);
+        const origUnload = section.unload?.bind(section);
+        let boundUrl: string | null = null;
+
+        section.load = async () => {
+          const url = await origLoad();
+          if (typeof url === 'string' && url.startsWith('blob:')) {
+            const htmlPromise = chapterHtmlByHref.get(section.id);
+            if (htmlPromise) {
+              const html = await htmlPromise;
+              if (html) {
+                registerIframeSrcdoc(url, html);
+                this.boundSrcdocUrls.add(url);
+                boundUrl = url;
+              }
+            }
+          }
+          return url;
+        };
+
+        if (origUnload) {
+          section.unload = () => {
+            if (boundUrl) {
+              unregisterIframeSrcdoc(boundUrl);
+              this.boundSrcdocUrls.delete(boundUrl);
+              boundUrl = null;
+            }
+            origUnload();
+          };
+        }
+      }
+    }
 
     this.toc = flattenToc(view.book?.toc);
     if (this.settings) {
@@ -258,6 +342,15 @@ export class EpubReaderAdapter implements ReaderEngine {
   private attachDocListeners(doc: Document) {
     if (this.attachedDocs.has(doc)) return;
     let pointerDownPos: { x: number; y: number } | null = null;
+    let suppressClickUntil = 0;
+    let touchState: {
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastT: number;
+      vx: number;
+      locked: boolean;
+    } | null = null;
 
     const handleSelection = () => {
       window.setTimeout(() => this.emitSelection(doc), 0);
@@ -270,6 +363,7 @@ export class EpubReaderAdapter implements ReaderEngine {
 
     const handleClick = (e: MouseEvent) => {
       if (!this.tapCb) return;
+      if (Date.now() < suppressClickUntil) return;
       const target = e.target as Element | null;
       if (target?.closest('a, button, input, summary, details, video, audio')) return;
 
@@ -285,21 +379,157 @@ export class EpubReaderAdapter implements ReaderEngine {
       const viewportX = e.clientX + (frameRect?.left ?? 0);
       const ratio = window.innerWidth > 0 ? viewportX / window.innerWidth : 0.5;
       const zone: 'left' | 'center' | 'right' =
-        ratio < 0.22 ? 'left' : ratio > 0.78 ? 'right' : 'center';
+        ratio < 0.26 ? 'left' : ratio > 0.74 ? 'right' : 'center';
       this.tapCb(zone);
+    };
+
+    // Forward keyboard shortcuts when focus is inside the EPUB iframe
+    const handleKeyDown = (e: KeyboardEvent) => {
+      this.keyDownCb?.(e);
+    };
+
+    // Smooth finger-coupled horizontal swipe inside EPUB iframe (capture phase so
+    // foliate-paginator's un-animated drag does not fight our paper-peel curl in flip mode)
+    const handleTouchStart = (e: TouchEvent) => {
+      if (this.settings?.flow === 'scrolled' || !this.swipeCb) return;
+      if (e.touches.length !== 1) {
+        touchState = null;
+        return;
+      }
+      if ((window.visualViewport?.scale ?? 1) > 1.05) {
+        touchState = null;
+        return;
+      }
+      const sel = doc.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        touchState = null;
+        return;
+      }
+      const t = e.touches[0];
+      const now = e.timeStamp || Date.now();
+      touchState = {
+        startX: t.screenX,
+        startY: t.screenY,
+        lastX: t.screenX,
+        lastT: now,
+        vx: 0,
+        locked: false,
+      };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (!touchState || !this.swipeCb || this.settings?.flow === 'scrolled') return;
+      if (e.touches.length !== 1 || (window.visualViewport?.scale ?? 1) > 1.05) {
+        if (touchState.locked) {
+          this.swipeCb({ phase: 'cancel', dx: 0, vx: 0, viewportWidth: window.innerWidth || 390 });
+        }
+        touchState = null;
+        return;
+      }
+      const anim = this.settings?.pageAnimation ?? 'flip';
+      if (anim === 'slide') return; // let foliate-paginator handle native slide drag
+
+      const t = e.touches[0];
+      const dx = t.screenX - touchState.startX;
+      const dy = t.screenY - touchState.startY;
+      const now = e.timeStamp || Date.now();
+      const dt = Math.max(1, now - touchState.lastT);
+      touchState.vx = (t.screenX - touchState.lastX) / dt;
+      touchState.lastX = t.screenX;
+      touchState.lastT = now;
+
+      if (!touchState.locked) {
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+          touchState.locked = true;
+        } else if (Math.abs(dy) > 14) {
+          touchState = null;
+          return;
+        }
+      }
+
+      if (touchState.locked) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.swipeCb({
+          phase: 'move',
+          dx,
+          vx: touchState.vx,
+          viewportWidth: window.innerWidth || 390,
+        });
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      const state = touchState;
+      touchState = null;
+      if (!state || !state.locked || !this.swipeCb) return;
+      const anim = this.settings?.pageAnimation ?? 'flip';
+      if (anim === 'slide') return;
+
+      e.stopImmediatePropagation();
+      suppressClickUntil = Date.now() + 350;
+
+      const t = e.changedTouches[0];
+      const dx = (t?.screenX ?? state.lastX) - state.startX;
+      const vw = window.innerWidth || 390;
+      const commitByDist = Math.abs(dx) > vw * 0.18;
+      const commitByVel = Math.abs(state.vx) > 0.32 && Math.abs(dx) > 24;
+      const commitDir: 1 | -1 | 0 = commitByDist || commitByVel ? (dx < 0 ? 1 : -1) : 0;
+
+      this.swipeCb({
+        phase: 'end',
+        dx,
+        vx: state.vx,
+        viewportWidth: vw,
+        commitDir,
+      });
+    };
+
+    const handleTouchCancel = () => {
+      if (touchState?.locked) {
+        this.swipeCb?.({ phase: 'cancel', dx: 0, vx: 0, viewportWidth: window.innerWidth || 390 });
+      }
+      touchState = null;
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      if (this.settings?.flow === 'scrolled' || !this.wheelTurnCb) return;
+      if (e.ctrlKey || e.metaKey) return; // allow pinch-zoom
+      const absX = Math.abs(e.deltaX);
+      const absY = Math.abs(e.deltaY);
+      const primary = absX > absY ? e.deltaX : e.deltaY;
+      if (Math.abs(primary) < 28) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - this.lastWheelTurnAt < 420) return;
+      this.lastWheelTurnAt = now;
+      this.wheelTurnCb(primary > 0 ? 1 : -1);
     };
 
     doc.addEventListener('pointerdown', handlePointerDown);
     doc.addEventListener('click', handleClick);
+    doc.addEventListener('keydown', handleKeyDown);
     doc.addEventListener('mouseup', handleSelection);
     doc.addEventListener('touchend', handleSelection);
     doc.addEventListener('keyup', handleSelection);
+    doc.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });
+    doc.addEventListener('touchmove', handleTouchMove, { capture: true, passive: false });
+    doc.addEventListener('touchend', handleTouchEnd, { capture: true });
+    doc.addEventListener('touchcancel', handleTouchCancel, { capture: true });
+    doc.addEventListener('wheel', handleWheel, { passive: false });
+
     this.attachedDocs.set(doc, () => {
       doc.removeEventListener('pointerdown', handlePointerDown);
       doc.removeEventListener('click', handleClick);
+      doc.removeEventListener('keydown', handleKeyDown);
       doc.removeEventListener('mouseup', handleSelection);
       doc.removeEventListener('touchend', handleSelection);
       doc.removeEventListener('keyup', handleSelection);
+      doc.removeEventListener('touchstart', handleTouchStart, true);
+      doc.removeEventListener('touchmove', handleTouchMove, true);
+      doc.removeEventListener('touchend', handleTouchEnd, true);
+      doc.removeEventListener('touchcancel', handleTouchCancel, true);
+      doc.removeEventListener('wheel', handleWheel);
     });
   }
 
@@ -583,6 +813,18 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.tapCb = cb;
   }
 
+  onKeyDown(cb: (ev: KeyboardEvent) => void): void {
+    this.keyDownCb = cb;
+  }
+
+  onSwipe(cb: (ev: ReaderSwipeEvent) => void): void {
+    this.swipeCb = cb;
+  }
+
+  onWheelTurn(cb: (dir: 1 | -1) => void): void {
+    this.wheelTurnCb = cb;
+  }
+
   destroy(): void {
     this.activePageAnim?.cancel();
     for (const cleanup of this.attachedDocs.values()) cleanup();
@@ -591,8 +833,17 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.view?.close();
     this.view?.remove();
     this.view = null;
+    for (const url of this.boundSrcdocUrls) {
+      unregisterIframeSrcdoc(url);
+    }
+    this.boundSrcdocUrls.clear();
+    this.releaseSrcdocBridge?.();
+    this.releaseSrcdocBridge = null;
     this.relocateCb = null;
     this.selectCb = null;
     this.tapCb = null;
+    this.keyDownCb = null;
+    this.swipeCb = null;
+    this.wheelTurnCb = null;
   }
 }
