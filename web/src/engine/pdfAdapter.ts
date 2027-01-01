@@ -9,6 +9,7 @@ import type {
 } from './types';
 import { configurePdfWorker } from './pdfjsSetup';
 import { themeHighlightColor } from './colors';
+import { getPdfCanvasFilter, getReaderThemeStyle } from '../features/reader/readerThemes';
 
 export interface PdfAnnotationInput {
   id: string;
@@ -36,6 +37,7 @@ export class PdfReaderAdapter implements ReaderEngine {
   private currentPage = 1;
   private pageCount = 0;
   private scale = 1.25;
+  private theme: ReaderSettings['theme'] = 'light';
   private pageAnimation: 'flip' | 'slide' | 'fade' | 'none' = 'flip';
   private userAdjustedScale = false;
   private activePageAnim: Animation | null = null;
@@ -226,6 +228,7 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
     this.canvas.style.width = `${viewport.width}px`;
     this.canvas.style.height = `${viewport.height}px`;
+    this.applyTheme();
     const ctx = this.canvas.getContext('2d');
     if (ctx) {
       await page.render({
@@ -383,8 +386,22 @@ export class PdfReaderAdapter implements ReaderEngine {
     }
   }
 
+  private applyTheme(): void {
+    this.canvas.style.filter = getPdfCanvasFilter(this.theme);
+    const theme = getReaderThemeStyle(this.theme);
+    if (theme.isDark) {
+      this.pageEl.style.backgroundColor = theme.panelBg;
+      this.pageEl.style.boxShadow = `0 0 0 1px ${theme.panelBorder}, 0 12px 32px -12px rgba(0, 0, 0, 0.65)`;
+    } else {
+      this.pageEl.style.backgroundColor = '#FFFFFF';
+      this.pageEl.style.boxShadow = '';
+    }
+  }
+
   applySettings(settings: ReaderSettings): void {
     this.pageAnimation = settings.pageAnimation ?? 'flip';
+    this.theme = settings.theme;
+    this.applyTheme();
     const nextScale = Math.max(0.75, settings.fontSize / 14);
     if (Math.abs(nextScale - this.scale) < 0.001) return;
     this.userAdjustedScale = true;

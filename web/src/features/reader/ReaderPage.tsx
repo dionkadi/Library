@@ -30,6 +30,7 @@ import type {
 } from '../../engine/types';
 import { SelectionPopover } from './SelectionPopover';
 import { SyncBanner } from './SyncBanner';
+import { THEME_STYLES } from './readerThemes';
 import { buildKeepaliveProgressPayload } from './keepalive';
 import { loadBookSource } from './bookLoader';
 import { PageFlipOverlay, type PageFlipHandle } from './PageFlipOverlay';
@@ -57,61 +58,6 @@ function isCoarsePointerDevice(): boolean {
     window.matchMedia('(pointer: coarse)').matches
   );
 }
-
-const THEME_STYLES: Record<
-  ReaderSettings['theme'],
-  {
-    label: string;
-    bg: string;
-    chromeBg: string;
-    text: string;
-    muted: string;
-    border: string;
-    swatch: string;
-    spineShadow: string;
-  }
-> = {
-  light: {
-    label: '纯白',
-    bg: '#FFFFFF',
-    chromeBg: 'rgba(255, 255, 255, 0.92)',
-    text: '#1C1917',
-    muted: '#78716C',
-    border: 'rgba(28, 25, 23, 0.08)',
-    swatch: '#FFFFFF',
-    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.03) 38%, rgba(28,25,23,0.07) 50%, rgba(28,25,23,0.025) 62%, transparent 100%)',
-  },
-  sepia: {
-    label: '纸张',
-    bg: '#F5ECD9',
-    chromeBg: 'rgba(245, 236, 217, 0.94)',
-    text: '#3B2F2F',
-    muted: '#7C6A5B',
-    border: 'rgba(59, 47, 47, 0.12)',
-    swatch: '#F5ECD9',
-    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.04) 38%, rgba(82,60,36,0.09) 50%, rgba(82,60,36,0.035) 62%, transparent 100%)',
-  },
-  dark: {
-    label: '夜读',
-    bg: '#1B1F27',
-    chromeBg: 'rgba(24, 28, 36, 0.94)',
-    text: '#E2E6ED',
-    muted: '#94A3B8',
-    border: 'rgba(255, 255, 255, 0.09)',
-    swatch: '#1B1F27',
-    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.12) 38%, rgba(0,0,0,0.28) 50%, rgba(0,0,0,0.12) 62%, transparent 100%)',
-  },
-  oled: {
-    label: '纯黑',
-    bg: '#000000',
-    chromeBg: 'rgba(10, 10, 12, 0.94)',
-    text: '#E5E7EB',
-    muted: '#9CA3AF',
-    border: 'rgba(255, 255, 255, 0.12)',
-    swatch: '#000000',
-    spineShadow: 'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.02) 48%, rgba(255,255,255,0.05) 50%, rgba(255,255,255,0.02) 52%, transparent 100%)',
-  },
-};
 
 function loadReaderSettings(): ReaderSettings {
   try {
@@ -652,6 +598,7 @@ export function ReaderPage({
   }, [selection]);
 
   const theme = THEME_STYLES[settings.theme];
+  const activePillStyle = { backgroundColor: theme.pillBg, color: theme.text };
   const activeFraction = scrubValue !== null ? scrubValue / 1000 : progressPct;
   const pctDisplay = Math.round(Math.max(0, Math.min(1, activeFraction)) * 100);
   const showSideRails = settings.flow === 'paginated' || bookFormat === 'pdf';
@@ -675,15 +622,19 @@ export function ReaderPage({
               key={key}
               type="button"
               onClick={() => updateSettings({ theme: key })}
-              className={`pressable flex flex-col items-center gap-1 rounded-xl p-1.5 text-[11px] ${
-                active ? 'ring-2 ring-[#A64B2A]' : 'ring-1 ring-stone-900/10'
+              className={`pressable flex flex-col items-center gap-1 rounded-xl border p-1.5 text-[11px] ${
+                active ? 'ring-2 ring-[#A64B2A]' : ''
               }`}
+              style={{
+                borderColor: theme.panelBorder,
+                backgroundColor: active ? theme.panelSurface : 'transparent',
+              }}
             >
               <span
-                className="h-7 w-full rounded-lg border border-stone-900/15 sm:h-6"
-                style={{ backgroundColor: t.swatch }}
+                className="h-7 w-full rounded-lg border sm:h-6"
+                style={{ backgroundColor: t.swatch, borderColor: theme.panelBorder }}
               />
-              <span className="text-stone-700">{t.label}</span>
+              <span style={{ color: theme.text }}>{t.label}</span>
             </button>
           );
         })}
@@ -692,41 +643,53 @@ export function ReaderPage({
       {/* Font Family (EPUB) */}
       {bookFormat === 'epub' && (
         <div className="mb-3 flex items-center justify-between">
-          <span className="text-xs text-stone-600">字体</span>
-          <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+          <span className="text-xs" style={{ color: theme.muted }}>字体</span>
+          <div
+            className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
+            style={{ backgroundColor: theme.panelSurface }}
+          >
             {(
               [
                 { id: 'serif', label: '衬线' },
                 { id: 'sans', label: '黑体' },
                 { id: 'publisher', label: '原书' },
               ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => updateSettings({ fontFamily: f.id })}
-                className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
-                  (settings.fontFamily ?? 'serif') === f.id
-                    ? 'bg-white text-[#1C1917] shadow-2xs'
-                    : 'text-stone-500'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+            ).map((f) => {
+              const selected = (settings.fontFamily ?? 'serif') === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => updateSettings({ fontFamily: f.id })}
+                  className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
+                    selected ? 'shadow-2xs' : ''
+                  }`}
+                  style={selected ? activePillStyle : { color: theme.muted }}
+                >
+                  {f.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
 
       {/* Font Size / PDF Scale */}
       <div className="mb-3 flex items-center justify-between">
-        <span className="text-xs text-stone-600">{bookFormat === 'pdf' ? '页面缩放' : '字号'}</span>
+        <span className="text-xs" style={{ color: theme.muted }}>
+          {bookFormat === 'pdf' ? '页面缩放' : '字号'}
+        </span>
         <div className="flex items-center gap-2">
           <button
             type="button"
             aria-label="减小字号"
             onClick={() => updateSettings({ fontSize: Math.max(12, settings.fontSize - 1) })}
-            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border border-stone-900/12 bg-[#FAF8F4] text-stone-700 sm:h-7 sm:w-7"
+            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border sm:h-7 sm:w-7"
+            style={{
+              borderColor: theme.panelBorder,
+              backgroundColor: theme.panelSurface,
+              color: theme.text,
+            }}
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
@@ -737,7 +700,12 @@ export function ReaderPage({
             type="button"
             aria-label="增大字号"
             onClick={() => updateSettings({ fontSize: Math.min(28, settings.fontSize + 1) })}
-            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border border-stone-900/12 bg-[#FAF8F4] text-stone-700 sm:h-7 sm:w-7"
+            className="pressable flex h-8 w-8 items-center justify-center rounded-lg border sm:h-7 sm:w-7"
+            style={{
+              borderColor: theme.panelBorder,
+              backgroundColor: theme.panelSurface,
+              color: theme.text,
+            }}
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
@@ -747,92 +715,115 @@ export function ReaderPage({
       {bookFormat === 'epub' && (
         <>
           <div className="mb-3 flex items-center justify-between">
-            <span className="text-xs text-stone-600">行距</span>
+            <span className="text-xs" style={{ color: theme.muted }}>行距</span>
             <div className="flex items-center gap-1.5">
-              {[1.5, 1.75, 2.0].map((lh) => (
-                <button
-                  key={lh}
-                  type="button"
-                  onClick={() => updateSettings({ lineHeight: lh })}
-                  className={`pressable rounded-lg px-2.5 py-1.5 text-[11px] font-medium tabular-nums sm:px-2 sm:py-1 ${
-                    Math.abs(settings.lineHeight - lh) < 0.05
-                      ? 'bg-[#1C1917] text-white'
-                      : 'bg-[#F2EDE4] text-stone-700'
-                  }`}
-                >
-                  {lh.toFixed(lh === 1.75 ? 2 : 1)}
-                </button>
-              ))}
+              {[1.5, 1.75, 2.0].map((lh) => {
+                const selected = Math.abs(settings.lineHeight - lh) < 0.05;
+                return (
+                  <button
+                    key={lh}
+                    type="button"
+                    onClick={() => updateSettings({ lineHeight: lh })}
+                    className={`pressable rounded-lg px-2.5 py-1.5 text-[11px] font-medium tabular-nums sm:px-2 sm:py-1 ${
+                      selected ? 'shadow-2xs' : ''
+                    }`}
+                    style={
+                      selected
+                        ? activePillStyle
+                        : { backgroundColor: theme.panelSurface, color: theme.muted }
+                    }
+                  >
+                    {lh.toFixed(lh === 1.75 ? 2 : 1)}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="mb-3 hidden items-center justify-between sm:flex">
-            <span className="text-xs text-stone-600">版面栏数</span>
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+            <span className="text-xs" style={{ color: theme.muted }}>版面栏数</span>
+            <div
+              className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
+              style={{ backgroundColor: theme.panelSurface }}
+            >
               {(
                 [
                   { id: 'auto', label: '自动' },
                   { id: 1, label: '单页' },
                   { id: 2, label: '双页' },
                 ] as const
-              ).map((c) => (
-                <button
-                  key={String(c.id)}
-                  type="button"
-                  onClick={() => updateSettings({ columns: c.id })}
-                  className={`pressable rounded-md px-2.5 py-1 font-medium ${
-                    (settings.columns ?? 'auto') === c.id
-                      ? 'bg-white text-[#1C1917] shadow-2xs'
-                      : 'text-stone-500'
-                  }`}
-                >
-                  {c.label}
-                </button>
-              ))}
+              ).map((c) => {
+                const selected = (settings.columns ?? 'auto') === c.id;
+                return (
+                  <button
+                    key={String(c.id)}
+                    type="button"
+                    onClick={() => updateSettings({ columns: c.id })}
+                    className={`pressable rounded-md px-2.5 py-1 font-medium ${
+                      selected ? 'shadow-2xs' : ''
+                    }`}
+                    style={selected ? activePillStyle : { color: theme.muted }}
+                  >
+                    {c.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="mb-3 hidden items-center justify-between sm:flex">
-            <span className="text-xs text-stone-600">版心宽度</span>
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+            <span className="text-xs" style={{ color: theme.muted }}>版心宽度</span>
+            <div
+              className="grid grid-cols-3 gap-1 rounded-lg p-0.5 text-[11px]"
+              style={{ backgroundColor: theme.panelSurface }}
+            >
               {(
                 [
                   { id: 'narrow', label: '窄栏' },
                   { id: 'medium', label: '适中' },
                   { id: 'wide', label: '宽栏' },
                 ] as const
-              ).map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => updateSettings({ pageWidth: w.id })}
-                  className={`pressable rounded-md px-2.5 py-1 font-medium ${
-                    (settings.pageWidth ?? 'medium') === w.id
-                      ? 'bg-white text-[#1C1917] shadow-2xs'
-                      : 'text-stone-500'
-                  }`}
-                >
-                  {w.label}
-                </button>
-              ))}
+              ).map((w) => {
+                const selected = (settings.pageWidth ?? 'medium') === w.id;
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => updateSettings({ pageWidth: w.id })}
+                    className={`pressable rounded-md px-2.5 py-1 font-medium ${
+                      selected ? 'shadow-2xs' : ''
+                    }`}
+                    style={selected ? activePillStyle : { color: theme.muted }}
+                  >
+                    {w.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="mb-3 flex items-center justify-between">
-            <span className="text-xs text-stone-600">翻页方式</span>
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
-              {(['paginated', 'scrolled'] as const).map((flow) => (
-                <button
-                  key={flow}
-                  type="button"
-                  onClick={() => updateSettings({ flow })}
-                  className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
-                    settings.flow === flow ? 'bg-white text-[#1C1917] shadow-2xs' : 'text-stone-500'
-                  }`}
-                >
-                  {flow === 'paginated' ? '分页' : '滚动'}
-                </button>
-              ))}
+            <span className="text-xs" style={{ color: theme.muted }}>翻页方式</span>
+            <div
+              className="grid grid-cols-2 gap-1 rounded-lg p-0.5 text-[11px]"
+              style={{ backgroundColor: theme.panelSurface }}
+            >
+              {(['paginated', 'scrolled'] as const).map((flow) => {
+                const selected = settings.flow === flow;
+                return (
+                  <button
+                    key={flow}
+                    type="button"
+                    onClick={() => updateSettings({ flow })}
+                    className={`pressable rounded-md px-2.5 py-1.5 font-medium sm:py-1 ${
+                      selected ? 'shadow-2xs' : ''
+                    }`}
+                    style={selected ? activePillStyle : { color: theme.muted }}
+                  >
+                    {flow === 'paginated' ? '分页' : '滚动'}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </>
@@ -840,8 +831,11 @@ export function ReaderPage({
 
       {/* Page-Turn Animation Selector (EPUB & PDF) */}
       <div className="flex items-center justify-between gap-2">
-        <span className="shrink-0 text-xs text-stone-600">翻页动画</span>
-        <div className="grid grid-cols-4 gap-1 rounded-lg bg-[#F2EDE4] p-0.5 text-[11px]">
+        <span className="shrink-0 text-xs" style={{ color: theme.muted }}>翻页动画</span>
+        <div
+          className="grid grid-cols-4 gap-1 rounded-lg p-0.5 text-[11px]"
+          style={{ backgroundColor: theme.panelSurface }}
+        >
           {(
             [
               { id: 'flip', label: '仿真' },
@@ -849,20 +843,22 @@ export function ReaderPage({
               { id: 'fade', label: '淡入' },
               { id: 'none', label: '无' },
             ] as const
-          ).map((anim) => (
-            <button
-              key={anim.id}
-              type="button"
-              onClick={() => updateSettings({ pageAnimation: anim.id })}
-              className={`pressable rounded-md px-2 py-1.5 font-medium sm:py-1 ${
-                (settings.pageAnimation ?? 'flip') === anim.id
-                  ? 'bg-white text-[#1C1917] shadow-2xs'
-                  : 'text-stone-500'
-              }`}
-            >
-              {anim.label}
-            </button>
-          ))}
+          ).map((anim) => {
+            const selected = (settings.pageAnimation ?? 'flip') === anim.id;
+            return (
+              <button
+                key={anim.id}
+                type="button"
+                onClick={() => updateSettings({ pageAnimation: anim.id })}
+                className={`pressable rounded-md px-2 py-1.5 font-medium sm:py-1 ${
+                  selected ? 'shadow-2xs' : ''
+                }`}
+                style={selected ? activePillStyle : { color: theme.muted }}
+              >
+                {anim.label}
+              </button>
+            );
+          })}
         </div>
       </div>
     </>
@@ -882,13 +878,13 @@ export function ReaderPage({
       <header
         data-testid="reader-header"
         data-visible={chromeVisible ? 'true' : 'false'}
-        className="fixed inset-x-0 top-0 z-30 grid min-h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 backdrop-blur-md sm:gap-3 sm:px-5"
+        className="reader-chrome fixed inset-x-0 top-0 z-30 grid min-h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 backdrop-blur-md sm:gap-3 sm:px-5"
         style={{
           backgroundColor: theme.chromeBg,
+          color: theme.text,
           borderBottom: `1px solid ${theme.border}`,
           paddingTop: 'env(safe-area-inset-top)',
           transform: chromeVisible ? 'translateY(0)' : 'translateY(-100%)',
-          transition: 'transform 220ms var(--ease-drawer)',
         }}
       >
         {/* Left Navigation */}
@@ -919,7 +915,7 @@ export function ReaderPage({
         </div>
 
         {/* Center Bounded Title & Chapter (strictly single-line truncated, never clips or overflows) */}
-        <div className="mx-auto flex min-w-0 max-w-md flex-col items-center justify-center py-1 text-center lg:max-w-lg">
+        <div className="mx-auto flex w-full min-w-0 max-w-md flex-col items-center justify-center overflow-hidden py-1 text-center lg:max-w-lg">
           <h1 className="font-editorial w-full truncate text-[13px] font-medium leading-4">
             {bookTitle || '阅读器'}
           </h1>
@@ -970,16 +966,22 @@ export function ReaderPage({
           {settingsOpen && (
             <div
               data-testid="reader-settings-panel"
-              className="popover-surface absolute right-0 top-11 z-40 hidden w-80 rounded-2xl border border-stone-900/12 bg-white p-4 text-[#1C1917] shadow-2xl shadow-black/20 sm:block"
-              style={{ transformOrigin: 'top right' }}
+              className="popover-surface absolute right-0 top-11 z-40 hidden w-80 rounded-2xl border p-4 shadow-2xl shadow-black/20 sm:block"
+              style={{
+                transformOrigin: 'top right',
+                backgroundColor: theme.panelBg,
+                color: theme.text,
+                borderColor: theme.panelBorder,
+              }}
             >
               <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold text-stone-800">阅读排版与动效</span>
+                <span className="text-xs font-semibold" style={{ color: theme.text }}>阅读排版与动效</span>
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(false)}
                   aria-label="关闭设置"
-                  className="pressable rounded p-0.5 text-stone-400 hover:text-stone-700"
+                  className="pressable rounded p-0.5 opacity-70 hover:opacity-100"
+                  style={{ color: theme.muted }}
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1000,17 +1002,26 @@ export function ReaderPage({
         >
           <div
             data-testid="reader-settings-sheet"
-            className="sheet-surface max-h-[82dvh] w-full overflow-y-auto rounded-t-3xl bg-white px-5 pt-3 text-[#1C1917] shadow-2xl"
-            style={{ paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))' }}
+            className="sheet-surface max-h-[82dvh] w-full overflow-y-auto rounded-t-3xl border-t px-5 pt-3 shadow-2xl"
+            style={{
+              paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))',
+              backgroundColor: theme.panelBg,
+              color: theme.text,
+              borderColor: theme.panelBorder,
+            }}
           >
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-stone-300" />
+            <div
+              className="mx-auto mb-3 h-1 w-10 rounded-full"
+              style={{ backgroundColor: theme.muted, opacity: 0.5 }}
+            />
             <div className="mb-4 flex items-center justify-between">
-              <span className="text-sm font-semibold text-stone-800">阅读排版与动效</span>
+              <span className="text-sm font-semibold" style={{ color: theme.text }}>阅读排版与动效</span>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
                 aria-label="关闭设置"
-                className="pressable rounded-lg p-1 text-stone-400 hover:text-stone-700"
+                className="pressable rounded-lg p-1 opacity-70 hover:opacity-100"
+                style={{ color: theme.muted }}
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1200,12 +1211,12 @@ export function ReaderPage({
 
       {/* Floating Bottom Scrubber & Navigation Bar */}
       <footer
-        className="fixed inset-x-0 bottom-0 z-30 px-3 pt-2 backdrop-blur-md sm:px-6"
+        className="reader-chrome fixed inset-x-0 bottom-0 z-30 px-3 pt-2 backdrop-blur-md sm:px-6"
         style={{
           backgroundColor: theme.chromeBg,
+          color: theme.text,
           borderTop: `1px solid ${theme.border}`,
           transform: chromeVisible ? 'translateY(0)' : 'translateY(100%)',
-          transition: 'transform 220ms var(--ease-drawer)',
           paddingBottom: 'max(0.55rem, env(safe-area-inset-bottom))',
         }}
       >
@@ -1283,30 +1294,39 @@ export function ReaderPage({
             if (e.target === e.currentTarget) setTocOpen(false);
           }}
         >
-          <aside data-testid="reader-toc-drawer" className="drawer-surface-left flex h-full w-full max-w-xs flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl sm:max-w-sm">
-            <div className="flex items-center justify-between border-b border-stone-900/[0.08] px-5 py-4">
+          <aside
+            data-testid="reader-toc-drawer"
+            className="drawer-surface-left flex h-full w-full max-w-xs flex-col shadow-2xl sm:max-w-sm"
+            style={{ backgroundColor: theme.panelBg, color: theme.text }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-5 py-4"
+              style={{ borderColor: theme.panelBorder }}
+            >
               <div className="min-w-0">
                 <h2 className="font-editorial truncate text-base font-semibold">目录</h2>
-                <p className="truncate text-[11px] text-stone-500">{bookTitle}</p>
+                <p className="truncate text-[11px]" style={{ color: theme.muted }}>{bookTitle}</p>
               </div>
               <button
                 type="button"
                 onClick={() => setTocOpen(false)}
                 aria-label="关闭目录"
-                className="pressable rounded-lg p-1.5 text-stone-400 hover:bg-stone-200/70 hover:text-stone-700"
+                className="pressable rounded-lg p-1.5 opacity-70 hover:opacity-100"
+                style={{ color: theme.muted }}
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-2.5">
               {toc.length === 0 ? (
-                <p className="py-12 text-center text-xs text-stone-500">本书未包含章节目录。</p>
+                <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>本书未包含章节目录。</p>
               ) : (
                 <ul className="space-y-0.5">
                   {toc.map((item, idx) => {
                     const active =
                       (chapterHref && item.href === chapterHref) ||
                       (chapterLabel && item.label === chapterLabel);
+                    const activeColor = theme.isDark ? '#E6B89C' : '#A64B2A';
                     return (
                       <li key={`${item.href}-${idx}`}>
                         <button
@@ -1316,17 +1336,22 @@ export function ReaderPage({
                             void engineRef.current?.goToHref?.(item.href);
                             setTocOpen(false);
                           }}
-                          style={{ paddingLeft: `${12 + Math.min(item.depth, 3) * 14}px` }}
+                          style={{
+                            paddingLeft: `${12 + Math.min(item.depth, 3) * 14}px`,
+                            backgroundColor: active
+                              ? theme.isDark
+                                ? 'rgba(166, 75, 42, 0.20)'
+                                : '#F7EBE5'
+                              : undefined,
+                            color: active ? activeColor : theme.text,
+                          }}
                           className={`pressable flex w-full items-center gap-2 rounded-xl py-2 pr-3 text-left text-xs ${
-                            active
-                              ? 'bg-[#F7EBE5] font-semibold text-[#A64B2A]'
-                              : 'text-stone-700 hover:bg-stone-200/50'
+                            active ? 'font-semibold' : 'hover:opacity-75'
                           }`}
                         >
                           <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              active ? 'bg-[#A64B2A]' : 'bg-transparent'
-                            }`}
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: active ? activeColor : 'transparent' }}
                           />
                           <span className="line-clamp-2 leading-snug">{item.label}</span>
                         </button>
@@ -1348,31 +1373,45 @@ export function ReaderPage({
             if (e.target === e.currentTarget) setNotesOpen(false);
           }}
         >
-          <aside data-testid="reader-notes-drawer" className="drawer-surface flex h-full w-full max-w-sm flex-col bg-[#FAF8F4] text-[#1C1917] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-stone-900/[0.08] px-5 py-4">
+          <aside
+            data-testid="reader-notes-drawer"
+            className="drawer-surface flex h-full w-full max-w-sm flex-col shadow-2xl"
+            style={{ backgroundColor: theme.panelBg, color: theme.text }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-5 py-4"
+              style={{ borderColor: theme.panelBorder }}
+            >
               <div>
                 <h2 className="font-editorial text-base font-semibold">本书划线与笔记</h2>
-                <p className="text-[11px] text-stone-500 tabular-nums">共 {bookNotes.length} 条记录</p>
+                <p className="text-[11px] tabular-nums" style={{ color: theme.muted }}>
+                  共 {bookNotes.length} 条记录
+                </p>
               </div>
               <button
                 type="button"
                 onClick={() => setNotesOpen(false)}
                 aria-label="关闭笔记抽屉"
-                className="pressable rounded-lg p-1.5 text-stone-400 hover:bg-stone-200/70 hover:text-stone-700"
+                className="pressable rounded-lg p-1.5 opacity-70 hover:opacity-100"
+                style={{ color: theme.muted }}
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <div className="flex-1 space-y-3 overflow-y-auto p-4">
               {bookNotes.length === 0 ? (
-                <p className="py-12 text-center text-xs text-stone-500">
+                <p className="py-12 text-center text-xs" style={{ color: theme.muted }}>
                   在正文中选中任意文字即可高亮或记笔记。
                 </p>
               ) : (
                 bookNotes.map((n) => (
                   <div
                     key={n.id}
-                    className="rounded-xl border border-stone-900/[0.08] bg-white p-3.5 shadow-2xs"
+                    className="rounded-xl border p-3.5 shadow-2xs"
+                    style={{
+                      backgroundColor: theme.panelSurface,
+                      borderColor: theme.panelBorder,
+                    }}
                   >
                     <button
                       type="button"
@@ -1384,8 +1423,11 @@ export function ReaderPage({
                       className="pressable block w-full text-left"
                     >
                       <blockquote
-                        className="border-l-[3px] pl-2.5 text-xs leading-relaxed text-stone-800 hover:text-[#A64B2A]"
-                        style={{ borderColor: themeHighlightColor(n.color) }}
+                        className="border-l-[3px] pl-2.5 text-xs leading-relaxed hover:opacity-80"
+                        style={{
+                          color: theme.text,
+                          borderColor: themeHighlightColor(n.color),
+                        }}
                       >
                         {n.quote}
                       </blockquote>
@@ -1400,7 +1442,12 @@ export function ReaderPage({
                           void handleUpdateNote(n, e.target.value);
                         }
                       }}
-                      className="mt-2.5 w-full resize-none rounded-lg border border-stone-900/[0.07] bg-[#FAF8F4]/70 px-2.5 py-1.5 text-xs text-stone-700 outline-none placeholder:text-stone-400 focus:border-[#A64B2A] focus:bg-white"
+                      className="mt-2.5 w-full resize-none rounded-lg border px-2.5 py-1.5 text-xs outline-none placeholder:text-stone-400 focus-visible:ring-2 focus-visible:ring-[#A64B2A]/40"
+                      style={{
+                        backgroundColor: theme.panelBg,
+                        borderColor: theme.panelBorder,
+                        color: theme.text,
+                      }}
                     />
                     <div className="mt-2 flex justify-end">
                       <HoldActionButton

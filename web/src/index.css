@@ -260,6 +260,15 @@ body {
   overscroll-behavior: none;
 }
 
+/* Reader header/footer chrome: slide + synchronized theme transitions */
+.reader-chrome {
+  transition:
+    transform 220ms var(--ease-drawer),
+    background-color 180ms ease,
+    color 180ms ease,
+    border-color 180ms ease;
+}
+
 /* Prevent iOS Safari automatic page zoom when focusing inputs on touch devices */
 @media (pointer: coarse) {
   input:not([type="range"]),
