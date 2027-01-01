@@ -94,3 +94,30 @@ class LibraryDatabase extends Dexie {
 }
 
 export const localDb = new LibraryDatabase();
+
+/**
+ * Wipe user-scoped local state on logout so switching accounts on a shared
+ * device never leaks books, notes, progress or pending outbox mutations.
+ * Keeps `syncMeta.device_id` so the device identity stays stable.
+ */
+export async function clearUserData(): Promise<void> {
+  await localDb.transaction(
+    'rw',
+    [
+      localDb.userBooks,
+      localDb.annotations,
+      localDb.shelves,
+      localDb.readingSessions,
+      localDb.outbox,
+      localDb.syncMeta,
+    ],
+    async () => {
+      await localDb.userBooks.clear();
+      await localDb.annotations.clear();
+      await localDb.shelves.clear();
+      await localDb.readingSessions.clear();
+      await localDb.outbox.clear();
+      await localDb.syncMeta.delete('cursor');
+    },
+  );
+}

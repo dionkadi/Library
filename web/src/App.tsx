@@ -8,7 +8,8 @@ import { AdminPage } from './features/admin/AdminPage';
 import { ReaderPage } from './features/reader/ReaderPage';
 import { apiClient } from './api/client';
 import { syncEngine } from './sync/instance';
-import { localDb } from './sync/db';
+import { clearUserData, localDb } from './sync/db';
+import { clearCoverUrlCache } from './features/shelf/coverCache';
 
 interface SessionUser {
   id: string;
@@ -58,7 +59,9 @@ function Shell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) 
       // best-effort logout
     }
     apiClient.setAccessToken(null);
-    await localDb.syncMeta.clear();
+    syncEngine.invalidate();
+    await clearUserData();
+    clearCoverUrlCache();
     onLogout();
   }
 

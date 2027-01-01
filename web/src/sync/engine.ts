@@ -23,8 +23,19 @@ export interface SyncTransport {
 
 export class SyncEngine {
   private inFlight: Promise<{ updatedBooks: LocalUserBook[] }> | null = null;
+  private epoch = 0;
 
   constructor(private readonly transport: SyncTransport) {}
+
+  /**
+   * Invalidate any in-flight sync round-trip (called on logout) so its pull
+   * result is discarded instead of repopulating cleared local tables, and so
+   * the next user starts with a fresh round-trip.
+   */
+  invalidate(): void {
+    this.epoch += 1;
+    this.inFlight = null;
+  }
 
   async getOrCreateDeviceId(): Promise<string> {
     const existing = await localDb.syncMeta.get('device_id');
@@ -89,14 +100,15 @@ export class SyncEngine {
   /** Coalesce concurrent sync requests onto a single in-flight round-trip. */
   async syncNow(): Promise<{ updatedBooks: LocalUserBook[] }> {
     if (this.inFlight) return this.inFlight;
-    const run = this.doSync().finally(() => {
-      this.inFlight = null;
+    const run: Promise<{ updatedBooks: LocalUserBook[] }> = this.doSync().finally(() => {
+      if (this.inFlight === run) this.inFlight = null;
     });
     this.inFlight = run;
     return run;
   }
 
   private async doSync(): Promise<{ updatedBooks: LocalUserBook[] }> {
+    const epoch = this.epoch;
     const pending = await localDb.outbox.toArray();
     if (pending.length > 0) {
       const payload = {
@@ -106,12 +118,14 @@ export class SyncEngine {
         reading_sessions: pending.filter((p) => p.kind === 'reading_session').map((p) => p.payload),
       };
       await this.transport.push(payload);
+      if (epoch !== this.epoch) return { updatedBooks: [] };
       await localDb.outbox.bulkDelete(pending.map((p) => p.id));
     }
 
     const cursorRow = await localDb.syncMeta.get('cursor');
     const since = cursorRow ? Number(cursorRow.value) : 0;
     const delta = await this.transport.pull(since);
+    if (epoch !== this.epoch) return { updatedBooks: [] };
 
     await localDb.transaction(
       'rw',

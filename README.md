@@ -90,8 +90,11 @@ cp deploy/.env.example deploy/.env
 # 2. 准备数据目录（uid/gid 1000，与容器内 appuser / litestream 一致）
 mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
 
-# 3. 启动（若 GHCR 尚无镜像，会自动使用 deploy/Dockerfile 在本地构建）
-cd deploy && docker compose up -d
+# 3. 启动（仅拉取 CI 构建好的 GHCR 镜像，不在 VPS 上编译以避免 OOM）
+cd deploy && docker compose pull && docker compose up -d --no-build
+
+# 本地开发如需从源码构建镜像：
+cd deploy && docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
 > 注意：`deploy/docker-compose.yml` 中所有必需变量均使用 `${VAR:?提示}` 语法，未配置时 Compose 会直接给出明确报错，而不会拼出 `ghcr.io//...` 之类的非法镜像名。

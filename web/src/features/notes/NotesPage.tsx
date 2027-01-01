@@ -1,20 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { localDb, type LocalAnnotation } from '../../sync/db';
 import { syncEngine } from '../../sync/instance';
 
 export function NotesPage() {
-  const [notes, setNotes] = useState<LocalAnnotation[]>([]);
+  const liveNotes = useLiveQuery(
+    () => localDb.annotations.toArray(),
+    [],
+    undefined as LocalAnnotation[] | undefined,
+  );
   const [filter, setFilter] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  async function load() {
-    const all = await localDb.annotations.toArray();
-    setNotes(all.filter((a) => !a.deleted_at));
-  }
-
-  useEffect(() => {
-    void load();
-  }, []);
+  const notes = (liveNotes ?? []).filter((a) => !a.deleted_at);
 
   async function saveNote(note: LocalAnnotation, markdown: string) {
     const updated: LocalAnnotation = {
@@ -23,7 +21,6 @@ export function NotesPage() {
       updated_at: Date.now(),
     };
     await syncEngine.enqueueAnnotation(updated);
-    await load();
     void syncEngine.syncNow();
   }
 

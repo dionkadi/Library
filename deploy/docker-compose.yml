@@ -3,17 +3,15 @@
 #        cp deploy/.env.example deploy/.env
 #   2. Prepare the data directory (owned by uid/gid 1000, matching appuser/litestream):
 #        mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
-#   3. Start: cd deploy && docker compose up -d
+#   3. Start (pulls the CI-built image, never builds on the VPS):
+#        cd deploy && docker compose pull && docker compose up -d --no-build
+#      For local development, build the image from source instead:
+#        cd deploy && docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 name: personal-library
 
 services:
   library:
     image: ghcr.io/${GHCR_OWNER:?Set GHCR_OWNER in deploy/.env (see deploy/.env.example)}/personal-library:latest
-    # Local fallback: if the GHCR image is not published/reachable, `docker compose up`
-    # builds it from the repository root instead of failing the pull.
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
     container_name: personal-library
     restart: unless-stopped
     user: "1000:1000"

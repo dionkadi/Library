@@ -56,7 +56,7 @@ export class PdfReaderAdapter implements ReaderEngine {
     mountTo.replaceChildren(this.pageEl);
   }
 
-  async open(source: File | string): Promise<void> {
+  async open(source: File | string, initialAnchor?: Anchor | null): Promise<void> {
     configurePdfWorker();
     const params =
       typeof source === 'string'
@@ -65,7 +65,13 @@ export class PdfReaderAdapter implements ReaderEngine {
     this.loadingTask = pdfjsLib.getDocument(params);
     this.pdf = await this.loadingTask.promise;
     this.pageCount = this.pdf.numPages;
-    await this.renderPage(1);
+    // Start directly on the saved page so we never briefly report page 1 (0%)
+    // for a book the reader had already progressed through.
+    const startPage =
+      initialAnchor?.type === 'pdf-rect' && initialAnchor.page >= 1
+        ? Math.min(initialAnchor.page, this.pageCount)
+        : 1;
+    await this.renderPage(startPage);
   }
 
   private async renderPage(pageNumber: number): Promise<void> {

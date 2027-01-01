@@ -62,6 +62,7 @@ impl RateLimiter {
 
 pub fn compression_predicate() -> impl Predicate + Clone {
     DefaultPredicate::new()
+        .and(NotForContentType::IMAGES)
         .and(NotForContentType::const_new("application/epub+zip"))
         .and(NotForContentType::const_new("application/pdf"))
         .and(

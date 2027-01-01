@@ -112,10 +112,8 @@ export function ReaderPage({
           }
         }
 
+        // Both adapters position to initialAnchor during open()
         await adapter.open(source, initialAnchor);
-        if (initialAnchor) {
-          await adapter.goTo(initialAnchor);
-        }
 
         // Load existing annotations for this book and render them
         const localAnnotations = (await localDb.annotations.where('book_id').equals(bookId).toArray())

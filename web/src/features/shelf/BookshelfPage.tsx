@@ -5,6 +5,7 @@ import { localDb, type LocalUserBook } from '../../sync/db';
 import { apiClient, apiFetchBlob } from '../../api/client';
 import { opfsCache } from '../../sync/opfs';
 import { UploadModal } from '../upload/UploadModal';
+import { loadCoverUrl, peekCoverUrl } from './coverCache';
 
 const STATUS_LABELS: Record<string, string> = {
   all: '全部',
@@ -14,8 +15,6 @@ const STATUS_LABELS: Record<string, string> = {
   archived: '归档',
 };
 
-const coverUrlCache = new Map<string, string>();
-
 function formatDuration(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
   const m = Math.floor(seconds / 60);
@@ -24,32 +23,32 @@ function formatDuration(seconds: number): string {
   return `${h}h ${m % 60}m`;
 }
 
-function BookCover({ book }: { book: LocalUserBook }) {
-  const [coverUrl, setCoverUrl] = useState<string | null>(() => coverUrlCache.get(book.book_id) ?? null);
-  const hasCover = book.parse_status === 'ready';
+export function BookCover({ book }: { book: LocalUserBook }) {
+  const coverKey = book.parse_status === 'ready' && book.cover_key ? book.cover_key : null;
+  const [coverUrl, setCoverUrl] = useState<string | null>(() => peekCoverUrl(book.book_id, coverKey));
 
   useEffect(() => {
-    if (!hasCover) return;
-    const cached = coverUrlCache.get(book.book_id);
+    if (!coverKey) {
+      setCoverUrl(null);
+      return;
+    }
+    const cached = peekCoverUrl(book.book_id, coverKey);
     if (cached) {
       setCoverUrl(cached);
       return;
     }
     let cancelled = false;
-    apiFetchBlob(`/api/books/${book.book_id}/cover`)
-      .then((blob) => {
-        if (cancelled) return;
-        const url = URL.createObjectURL(blob);
-        coverUrlCache.set(book.book_id, url);
-        setCoverUrl(url);
+    loadCoverUrl(book.book_id, coverKey, apiFetchBlob)
+      .then((url) => {
+        if (!cancelled) setCoverUrl(url);
       })
       .catch(() => {
-        // no cover available: keep placeholder
+        // no cover available or cache cleared: keep placeholder
       });
     return () => {
       cancelled = true;
     };
-  }, [book.book_id, hasCover]);
+  }, [book.book_id, coverKey]);
 
   if (coverUrl) {
     return (

@@ -234,6 +234,16 @@ fn compression_predicate_skips_partial_and_binary_book_types() {
         .insert(header::CONTENT_TYPE, "application/epub+zip".parse().unwrap());
     assert!(!pred.should_compress(&epub));
 
+    let mut webp = axum::http::Response::new(payload.to_string());
+    webp.headers_mut()
+        .insert(header::CONTENT_TYPE, "image/webp".parse().unwrap());
+    assert!(!pred.should_compress(&webp));
+
+    let mut png = axum::http::Response::new(payload.to_string());
+    png.headers_mut()
+        .insert(header::CONTENT_TYPE, "image/png".parse().unwrap());
+    assert!(!pred.should_compress(&png));
+
     let mut json = axum::http::Response::new(payload.to_string());
     json.headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
