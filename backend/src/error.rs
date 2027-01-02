@@ -27,6 +27,8 @@ pub enum AppError {
     TooManyRequests(String),
     #[error("{0}")]
     PayloadTooLarge(String),
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
     #[error("internal error: {0}")]
@@ -43,6 +45,9 @@ impl IntoResponse for AppError {
             Self::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m),
             Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", m),
             Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", m),
+            Self::ServiceUnavailable(m) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "RESTORE_FAILED", m)
+            }
             Self::Db(e) => {
                 tracing::error!(error = %e, "database error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", "数据库内部错误".into())

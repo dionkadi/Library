@@ -1945,6 +1945,7 @@ dependencies = [
  "axum-extra",
  "base64 0.23.1",
  "bytes",
+ "flate2",
  "futures-util",
  "hex",
  "hmac",

@@ -12,7 +12,7 @@ async fn local_storage_presign_put_head_and_range_get() {
     let dir = tempfile::tempdir().unwrap();
     let local = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "super-secret-hmac-key-at-least-32-bytes".into(),
     ));
     let app = local_storage_router(local.clone());
@@ -63,4 +63,40 @@ async fn local_storage_presign_put_head_and_range_get() {
     );
     let body = range_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"2345");
+}
+
+#[tokio::test]
+async fn local_storage_presign_url_handles_none_and_trailing_slash() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let relative = LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        None,
+        "super-secret-hmac-key-at-least-32-bytes".into(),
+    );
+    let rel_put = relative
+        .presign_put("books/ab/rel.epub", "application/epub+zip", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(rel_put.url.starts_with("/api/storage/direct/"), "got {}", rel_put.url);
+    let rel_get = relative
+        .presign_get("books/ab/rel.epub", Duration::from_secs(60), None)
+        .await
+        .unwrap();
+    assert!(rel_get.url.starts_with("/api/storage/direct/"), "got {}", rel_get.url);
+
+    let trimmed = LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        Some("http://test.local/".into()),
+        "super-secret-hmac-key-at-least-32-bytes".into(),
+    );
+    let abs_get = trimmed
+        .presign_get("books/ab/rel.epub", Duration::from_secs(60), None)
+        .await
+        .unwrap();
+    assert!(
+        abs_get.url.starts_with("http://test.local/api/storage/direct/"),
+        "got {}",
+        abs_get.url
+    );
 }

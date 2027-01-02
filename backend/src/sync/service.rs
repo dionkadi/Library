@@ -116,6 +116,7 @@ pub struct SyncUserBookRow {
     pub authors_json: String,
     pub format: String,
     pub parse_status: String,
+    pub storage_tier: String,
     pub cover_key: Option<String>,
     pub page_count: Option<i64>,
     pub shelf_status: String,
@@ -236,7 +237,7 @@ impl SyncService {
 
         // 1. Reading progress (LWW by last_read_at)
         for p in payload.progress {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE user_books
                  SET progress_anchor_json = ?1,
                      progress_percent = ?2,
@@ -259,6 +260,19 @@ impl SyncService {
             .bind(&p.book_id)
             .execute(&mut *tx)
             .await?;
+
+            if res.rows_affected() > 0 {
+                let touched = now.max(p.last_read_at);
+                sqlx::query(
+                    "UPDATE book_files
+                     SET last_accessed_at = MAX(last_accessed_at, ?1)
+                     WHERE id = (SELECT file_id FROM books WHERE id = ?2)",
+                )
+                .bind(touched)
+                .bind(&p.book_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         // 2. Annotations (idempotent UUID v7 upsert, LWW by updated_at + soft delete)
@@ -367,7 +381,7 @@ impl SyncService {
             .await?;
 
             if res.rows_affected() == 1 {
-                sqlx::query(
+                let ub_res = sqlx::query(
                     "UPDATE user_books SET total_read_seconds = total_read_seconds + ?1, sync_version = ?2, updated_at = ?3
                      WHERE user_id = ?4 AND book_id = ?5",
                 )
@@ -378,6 +392,18 @@ impl SyncService {
                 .bind(&rs.book_id)
                 .execute(&mut *tx)
                 .await?;
+
+                if ub_res.rows_affected() > 0 {
+                    sqlx::query(
+                        "UPDATE book_files
+                         SET last_accessed_at = MAX(last_accessed_at, ?1)
+                         WHERE id = (SELECT file_id FROM books WHERE id = ?2)",
+                    )
+                    .bind(now)
+                    .bind(&rs.book_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
 
@@ -393,7 +419,7 @@ impl SyncService {
 
         let user_books = sqlx::query_as::<_, SyncUserBookRow>(
             "SELECT ub.id, ub.book_id, b.title, ub.custom_title, b.authors_json,
-                    bf.format, bf.parse_status, bf.cover_key, bf.page_count,
+                    bf.format, bf.parse_status, bf.storage_tier, bf.cover_key, bf.page_count,
                     ub.shelf_status, ub.progress_anchor_json, ub.progress_percent,
                     ub.total_read_seconds, ub.last_device_id, ub.last_read_at,
                     ub.sync_version, ub.updated_at, ub.deleted_at

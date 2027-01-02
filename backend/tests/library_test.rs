@@ -26,7 +26,7 @@ async fn upload_parse_dedup_search_and_gc() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let auth = AuthService::new(pools.clone(), "jwt-secret-key-with-at-least-32-chars".into(), Some("boot".into()));

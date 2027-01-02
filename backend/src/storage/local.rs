@@ -26,16 +26,26 @@ pub struct LocalTokenClaims {
 
 pub struct LocalDiskStorage {
     root_dir: PathBuf,
-    public_base_url: String,
+    public_base_url: Option<String>,
     hmac_secret: Vec<u8>,
 }
 
 impl LocalDiskStorage {
-    pub fn new(root_dir: PathBuf, public_base_url: String, hmac_secret: String) -> Self {
+    pub fn new(root_dir: PathBuf, public_base_url: Option<String>, hmac_secret: String) -> Self {
+        let public_base_url = public_base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
         Self {
             root_dir,
-            public_base_url: public_base_url.trim_end_matches('/').to_string(),
+            public_base_url,
             hmac_secret: hmac_secret.into_bytes(),
+        }
+    }
+
+    fn direct_url(&self, token: &str) -> String {
+        match &self.public_base_url {
+            Some(base) => format!("{base}/api/storage/direct/{token}"),
+            None => format!("/api/storage/direct/{token}"),
         }
     }
 
@@ -100,7 +110,7 @@ impl Storage for LocalDiskStorage {
             exp_ms,
         })?;
         Ok(PresignedUrl {
-            url: format!("{}/api/storage/direct/{token}", self.public_base_url),
+            url: self.direct_url(&token),
             expires_at_ms: exp_ms,
         })
     }
@@ -120,7 +130,7 @@ impl Storage for LocalDiskStorage {
             exp_ms,
         })?;
         Ok(PresignedUrl {
-            url: format!("{}/api/storage/direct/{token}", self.public_base_url),
+            url: self.direct_url(&token),
             expires_at_ms: exp_ms,
         })
     }

@@ -5,7 +5,7 @@ use std::env;
 pub enum StorageBackendConfig {
     Local {
         root_dir: String,
-        public_base_url: String,
+        public_base_url: Option<String>,
         hmac_secret: String,
     },
     R2 {
@@ -18,6 +18,16 @@ pub enum StorageBackendConfig {
 }
 
 #[derive(Debug, Clone)]
+pub enum ArchiveBackendConfig {
+    None,
+    Rclone {
+        remote: String,
+        config_path: String,
+        bwlimit: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
     pub database_path: String,
@@ -26,6 +36,10 @@ pub struct Config {
     pub cookie_secure: bool,
     pub max_epub_bytes: u64,
     pub max_pdf_bytes: u64,
+    pub upload_chunk_bytes: u64,
+    pub archive: ArchiveBackendConfig,
+    pub backup_interval_hours: u64,
+    pub cold_evict_after_days: u64,
     pub storage: StorageBackendConfig,
 }
 
@@ -53,10 +67,41 @@ impl Config {
             _ => StorageBackendConfig::Local {
                 root_dir: env::var("LOCAL_STORAGE_DIR").unwrap_or_else(|_| "./data/objects".into()),
                 public_base_url: env::var("PUBLIC_BASE_URL")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 hmac_secret: env::var("LOCAL_STORAGE_SECRET").unwrap_or_else(|_| jwt_secret.clone()),
             },
         };
+
+        let upload_chunk_bytes = env::var("UPLOAD_CHUNK_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20 * 1024 * 1024)
+            .clamp(1024 * 1024, 90 * 1024 * 1024);
+
+        let archive_kind = env::var("ARCHIVE_BACKEND").unwrap_or_else(|_| "none".into());
+        let archive = match archive_kind.as_str() {
+            "rclone" => ArchiveBackendConfig::Rclone {
+                remote: env::var("ARCHIVE_RCLONE_REMOTE")
+                    .unwrap_or_else(|_| "gdrive-crypt".into()),
+                config_path: env::var("ARCHIVE_RCLONE_CONFIG")
+                    .unwrap_or_else(|_| "/data/rclone/rclone.conf".into()),
+                bwlimit: env::var("ARCHIVE_BWLIMIT").unwrap_or_else(|_| "10M".into()),
+            },
+            _ => ArchiveBackendConfig::None,
+        };
+
+        let backup_interval_hours = env::var("BACKUP_INTERVAL_HOURS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24)
+            .max(1);
+
+        let cold_evict_after_days = env::var("COLD_EVICT_AFTER_DAYS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(14);
 
         Ok(Self {
             bind_addr: env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into()),
@@ -72,6 +117,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500 * 1024 * 1024),
+            upload_chunk_bytes,
+            archive,
+            backup_interval_hours,
+            cold_evict_after_days,
             storage,
         })
     }

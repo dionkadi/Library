@@ -34,7 +34,7 @@ async fn parse_completion_and_shared_metadata_update_bump_sync_for_owners() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let auth = AuthService::new(
@@ -137,7 +137,7 @@ async fn stale_running_jobs_are_reset_to_queued() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let jobs = JobRunner::new(pools.clone(), storage);
@@ -166,7 +166,7 @@ async fn local_storage_full_get_streams_entire_object() {
     let dir = tempfile::tempdir().unwrap();
     let local = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "super-secret-hmac-key-at-least-32-bytes".into(),
     ));
     let app = local_storage_router(local.clone());
@@ -258,7 +258,7 @@ async fn authenticated_book_file_endpoint_streams_full_and_range() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let jwt_secret = "jwt-secret-key-with-at-least-32-chars".to_string();
@@ -356,7 +356,7 @@ async fn search_matches_chinese_substrings_and_custom_title() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let auth = AuthService::new(
@@ -489,7 +489,7 @@ async fn retry_parse_bumps_sync_version() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let auth = AuthService::new(
@@ -653,7 +653,7 @@ async fn update_book_invalid_shelf_status_returns_bad_request() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let auth = AuthService::new(
@@ -797,7 +797,7 @@ async fn upload_init_resumes_uploading_row_with_200_and_fresh_presign() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let jwt_secret = "jwt-secret-key-with-at-least-32-chars".to_string();
@@ -1400,7 +1400,7 @@ async fn local_storage_put_failure_cleans_up_uploading_temp_file() {
     let dir = tempfile::tempdir().unwrap();
     let local = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "super-secret-hmac-key-at-least-32-bytes".into(),
     ));
     let app = local_storage_router(local.clone());
@@ -1456,7 +1456,7 @@ async fn stale_uploading_gc_uses_updated_at() {
     let dir = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(LocalDiskStorage::new(
         dir.path().to_path_buf(),
-        "http://test.local".into(),
+        Some("http://test.local".into()),
         "secret-key-32-bytes-long-for-tests".into(),
     ));
     let jobs = JobRunner::new(pools.clone(), storage);
