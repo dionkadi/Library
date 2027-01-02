@@ -57,6 +57,7 @@ sudo chown -R 1000:1000 /opt/books
    - **Type**：`HTTP`
    - **URL**：`127.0.0.1:6789`
 2. 保存后确认宿主机的 `cloudflared` 服务运行正常（`sudo systemctl status cloudflared`）。
+3. **（稳定性建议）**：如果宿主机 `journalctl -u cloudflared` 日志中频繁出现 `failed to accept QUIC stream: timeout` 或浏览器偶发 `502`（部分海外 VPS 线路对 UDP/QUIC 存在丢包/限速），建议通过 `sudo systemctl edit cloudflared` 为 `cloudflared` 启动命令加上 `--protocol http2` 切换为 TCP HTTP/2 传输，并执行 `sudo systemctl daemon-reload && sudo systemctl restart cloudflared`。
 
 > **说明**：本地存储模式下，客户端上传与下载默认使用相对路径 `/api/storage/direct/{token}`，由当前 HTTPS 域名直接经 `cloudflared` 转发到 `127.0.0.1:6789`，无需配置额外域名的 CORS 或 `PUBLIC_BASE_URL`。
 
@@ -146,9 +147,10 @@ chmod 600 .env
 ```bash
 cd /opt/books
 docker compose pull
-docker compose up -d --no-build
+docker compose up -d --no-build --remove-orphans
 docker compose logs -f --tail=50
 ```
+*(说明：从旧版多容器编排迁移升级时，加上 `--remove-orphans` 可自动清理已移除的 `library-cloudflared` / `library-litestream` 残留容器。)*
 1. 首次部署：访问 `https://books.yourdomain.com`，切换到 **「初始化」** Tab，凭 `BOOTSTRAP_TOKEN` 创建首位管理员账号；完成后清空 `/opt/books/.env` 中的 `BOOTSTRAP_TOKEN` 并执行 `docker compose up -d --no-build library` 永久关闭初始化入口。
 2. 验收：用管理员账号登录进入 **管理后台** → **「存储与备份」** 卡片，点击 **「立即备份与清理」**，随后检查容器日志与 Google Drive 内容：
    ```bash

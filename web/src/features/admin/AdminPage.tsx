@@ -120,6 +120,10 @@ export function AdminPage({
   const sessionsSeqRef = useRef(0);
   const storageSeqRef = useRef(0);
   const storagePollTimerRef = useRef<number | null>(null);
+  const storagePollRetriesRef = useRef(0);
+  const maintenanceRunningRef = useRef(false);
+
+  const MAX_STORAGE_POLL_RETRIES = 4;
 
   function clearStoragePollTimer() {
     if (storagePollTimerRef.current !== null) {
@@ -134,6 +138,8 @@ export function AdminPage({
     try {
       const data = await apiClient.request<StorageStatus>('/api/admin/storage/status');
       if (seq !== storageSeqRef.current || !mountedRef.current) return;
+      storagePollRetriesRef.current = 0;
+      maintenanceRunningRef.current = data.maintenance_running;
       setStorageStatus(data);
       setStorageError(null);
       if (data.maintenance_running) {
@@ -144,6 +150,16 @@ export function AdminPage({
       }
     } catch (err) {
       if (seq !== storageSeqRef.current || !mountedRef.current) return;
+      if (maintenanceRunningRef.current && storagePollRetriesRef.current < MAX_STORAGE_POLL_RETRIES) {
+        const attempt = ++storagePollRetriesRef.current;
+        const delayMs = Math.min(12_000, 3000 * attempt);
+        setStorageError(`网络波动，正在自动重试刷新状态（${attempt}/${MAX_STORAGE_POLL_RETRIES}）…`);
+        storagePollTimerRef.current = window.setTimeout(() => {
+          storagePollTimerRef.current = null;
+          void loadStorageStatus();
+        }, delayMs);
+        return;
+      }
       setStorageError(err instanceof Error ? err.message : '加载存储状态失败');
     } finally {
       if (seq === storageSeqRef.current && mountedRef.current) {
@@ -157,14 +173,19 @@ export function AdminPage({
     setStartingMaintenance(true);
     try {
       await apiClient.request<void>('/api/admin/storage/maintenance', { method: 'POST' });
+      if (!mountedRef.current) return;
       toast('已启动备份与清理任务', 'success');
-      if (mountedRef.current) {
-        setStorageStatus((prev) => (prev ? { ...prev, maintenance_running: true } : prev));
-      }
+      storagePollRetriesRef.current = 0;
+      maintenanceRunningRef.current = true;
+      setStorageError(null);
+      setStorageStatus((prev) => (prev ? { ...prev, maintenance_running: true } : prev));
       void loadStorageStatus();
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiError && err.status === 409) {
         toast('备份与清理任务已在运行中');
+        storagePollRetriesRef.current = 0;
+        maintenanceRunningRef.current = true;
         void loadStorageStatus();
       } else {
         toast('启动备份与清理失败', 'error');
@@ -473,21 +494,38 @@ export function AdminPage({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={startingMaintenance || Boolean(storageStatus?.maintenance_running)}
-            onClick={() => void triggerMaintenance()}
-            className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50 sm:min-h-0"
-          >
-            {startingMaintenance || storageStatus?.maintenance_running ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            <span>
-              {storageStatus?.maintenance_running ? '备份与清理中…' : '立即备份与清理'}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="刷新存储状态"
+              disabled={storageLoading}
+              onClick={() => {
+                storagePollRetriesRef.current = 0;
+                setStorageLoading(true);
+                void loadStorageStatus();
+              }}
+              className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-stone-900/12 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 sm:min-h-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+              <span>刷新状态</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={startingMaintenance || Boolean(storageStatus?.maintenance_running)}
+              onClick={() => void triggerMaintenance()}
+              className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50 sm:min-h-0"
+            >
+              {startingMaintenance || storageStatus?.maintenance_running ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {storageStatus?.maintenance_running ? '备份与清理中…' : '立即备份与清理'}
+              </span>
+            </button>
+          </div>
         </div>
 
         {storageLoading && !storageStatus ? (
