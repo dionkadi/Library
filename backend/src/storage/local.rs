@@ -1,5 +1,5 @@
 use super::{validate_key, ObjectMeta, PresignedUrl, Storage, StreamedObject};
-use crate::db::now_ms;
+use crate::db::{new_id, now_ms};
 use crate::error::AppError;
 use async_trait::async_trait;
 use axum::body::Body;
@@ -59,6 +59,7 @@ pub struct LocalDiskStorage {
     public_base_url: Option<String>,
     hmac_secret: Vec<u8>,
     chunk_size_bytes: u64,
+    meta_lock: tokio::sync::Mutex<()>,
 }
 
 impl LocalDiskStorage {
@@ -71,6 +72,7 @@ impl LocalDiskStorage {
             public_base_url,
             hmac_secret: hmac_secret.into_bytes(),
             chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            meta_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -109,6 +111,100 @@ impl LocalDiskStorage {
             .and_then(|n| n.to_str())
             .ok_or_else(|| AppError::Internal("invalid storage path".into()))?;
         Ok(base.with_file_name(format!("{file_name}.{upload_id}.part.meta")))
+    }
+
+    pub async fn prepare_chunk_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        size_bytes: u64,
+        chunk_size: u64,
+        total_chunks: u32,
+    ) -> Result<PathBuf, AppError> {
+        let part_path = self.part_path(key, upload_id)?;
+        let meta_path = self.meta_path(key, upload_id)?;
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| AppError::Internal(format!("mkdir: {e}")))?;
+        }
+
+        let _guard = self.meta_lock.lock().await;
+        match tokio::fs::read(&meta_path).await {
+            Ok(bytes) => {
+                let matches = serde_json::from_slice::<ChunkMeta>(&bytes).is_ok_and(|m| {
+                    m.size_bytes == size_bytes
+                        && m.chunk_size == chunk_size
+                        && m.total_chunks == total_chunks
+                });
+                if !matches {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let _ = tokio::fs::remove_file(&meta_path).await;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(AppError::Internal(format!("read chunk meta: {e}"))),
+        }
+        Ok(part_path)
+    }
+
+    pub async fn record_completed_chunk(
+        &self,
+        key: &str,
+        upload_id: &str,
+        size_bytes: u64,
+        chunk_size: u64,
+        total_chunks: u32,
+        chunk_index: u32,
+    ) -> Result<(), AppError> {
+        let meta_path = self.meta_path(key, upload_id)?;
+        let _guard = self.meta_lock.lock().await;
+
+        let mut meta = match tokio::fs::read(&meta_path).await {
+            Ok(bytes) => match serde_json::from_slice::<ChunkMeta>(&bytes) {
+                Ok(m)
+                    if m.size_bytes == size_bytes
+                        && m.chunk_size == chunk_size
+                        && m.total_chunks == total_chunks =>
+                {
+                    m
+                }
+                _ => {
+                    return Err(AppError::Conflict(
+                        "chunk upload metadata changed during upload".into(),
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ChunkMeta {
+                size_bytes,
+                chunk_size,
+                total_chunks,
+                completed: Vec::new(),
+            },
+            Err(e) => return Err(AppError::Internal(format!("read chunk meta: {e}"))),
+        };
+
+        if !meta.completed.contains(&chunk_index) {
+            meta.completed.push(chunk_index);
+            meta.completed.sort_unstable();
+        }
+
+        let meta_json = serde_json::to_vec(&meta)
+            .map_err(|e| AppError::Internal(format!("serialize chunk meta: {e}")))?;
+        let meta_name = meta_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| AppError::Internal("invalid meta path".into()))?;
+        let meta_tmp = meta_path.with_file_name(format!("{meta_name}.{}.tmp", new_id()));
+        if let Err(e) = tokio::fs::write(&meta_tmp, meta_json).await {
+            let _ = tokio::fs::remove_file(&meta_tmp).await;
+            return Err(AppError::Internal(format!("write chunk meta: {e}")));
+        }
+        if let Err(e) = tokio::fs::rename(&meta_tmp, &meta_path).await {
+            let _ = tokio::fs::remove_file(&meta_tmp).await;
+            return Err(AppError::Internal(format!("rename chunk meta: {e}")));
+        }
+        Ok(())
     }
 
     fn sign_claims(&self, claims: &LocalTokenClaims) -> Result<String, AppError> {
@@ -440,7 +536,7 @@ impl Storage for LocalDiskStorage {
                     };
                     if !(name.ends_with(".part")
                         || name.ends_with(".part.meta")
-                        || name.ends_with(".part.meta.tmp"))
+                        || (name.contains(".part.meta.") && name.ends_with(".tmp")))
                     {
                         continue;
                     }

@@ -365,21 +365,106 @@ async fn local_storage_cleans_up_stale_part_files() {
         .unwrap();
     let part = local.part_path("books/ef/stale.epub", "up-stale").unwrap();
     let meta = local.meta_path("books/ef/stale.epub", "up-stale").unwrap();
+    let meta_name = meta.file_name().unwrap().to_str().unwrap();
+    let meta_tmp = meta.with_file_name(format!("{meta_name}.01940000-0000-7000-8000-000000000001.tmp"));
     tokio::fs::write(&part, b"partial").await.unwrap();
     tokio::fs::write(&meta, b"{}").await.unwrap();
+    tokio::fs::write(&meta_tmp, b"{}").await.unwrap();
 
     // Recent files must not be removed when max_age_ms is large
     let removed_none = local.cleanup_stale_chunks(60_000).await.unwrap();
     assert_eq!(removed_none, 0);
     assert!(part.exists());
     assert!(meta.exists());
+    assert!(meta_tmp.exists());
 
-    // With max_age_ms = 0, .part and .part.meta are removed while final objects remain
+    // With max_age_ms = 0, .part, .part.meta, and .part.meta.{uuid}.tmp are removed while final objects remain
     let removed = local.cleanup_stale_chunks(0).await.unwrap();
-    assert_eq!(removed, 2);
+    assert_eq!(removed, 3);
     assert!(!part.exists());
     assert!(!meta.exists());
+    assert!(!meta_tmp.exists());
     assert!(local.head("books/ef/keep.epub").await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_storage_chunked_upload_handles_concurrent_chunks_without_dropping_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        LocalDiskStorage::new(
+            dir.path().to_path_buf(),
+            None,
+            "super-secret-hmac-key-at-least-32-bytes".into(),
+        )
+        .with_chunk_size(4),
+    );
+    let app = local_storage_router(local.clone());
+
+    let total_chunks: u32 = 16;
+    let data: Vec<u8> = (0..(total_chunks * 4)).map(|i| (i % 251) as u8).collect();
+    let sha = hex::encode(Sha256::digest(&data));
+    let key = "books/aa/concurrent.epub";
+    let signed = local
+        .presign_chunked_put(
+            key,
+            "up-conc",
+            data.len() as u64,
+            4,
+            total_chunks,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for idx in 0..total_chunks {
+        let app_clone = app.clone();
+        let url = format!("{}?chunk_index={idx}&total_chunks={total_chunks}", signed.url);
+        let start = (idx * 4) as usize;
+        let bytes = data[start..start + 4].to_vec();
+        handles.push(tokio::spawn(async move {
+            // Stream in 1-byte frames with yields to force overlapping reads/writes.
+            let frames: Vec<Result<bytes::Bytes, std::io::Error>> = bytes
+                .into_iter()
+                .map(|b| Ok(bytes::Bytes::from(vec![b])))
+                .collect();
+            let stream = futures_util::stream::unfold(frames.into_iter(), |mut iter| async move {
+                tokio::task::yield_now().await;
+                iter.next().map(|item| (item, iter))
+            });
+            let resp = app_clone
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(url)
+                        .body(Body::from_stream(stream))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let meta_bytes = tokio::fs::read(local.meta_path(key, "up-conc").unwrap())
+        .await
+        .unwrap();
+    let meta: personal_library::storage::local::ChunkMeta =
+        serde_json::from_slice(&meta_bytes).unwrap();
+    let expected_completed: Vec<u32> = (0..total_chunks).collect();
+    assert_eq!(meta.completed, expected_completed);
+
+    local
+        .finalize_upload(key, "up-conc", data.len() as u64, &sha)
+        .await
+        .unwrap();
+    let saved = tokio::fs::read(local.object_path(key).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(saved, data);
 }
 
 #[tokio::test]
