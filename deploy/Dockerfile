@@ -13,10 +13,10 @@ WORKDIR /src/backend
 RUN cargo build --release --locked
 
 FROM debian:trixie-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates rclone && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 appuser
 WORKDIR /app
 COPY --from=rust-builder /src/backend/target/release/personal-library /app/personal-library
 USER appuser
-EXPOSE 8080
+EXPOSE 6789
 ENTRYPOINT ["/app/personal-library"]

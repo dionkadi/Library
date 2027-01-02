@@ -1,8 +1,9 @@
 # Before first start on the host:
 #   1. Copy .env.example to .env and fill in the required values:
 #        cp deploy/.env.example deploy/.env
-#   2. Prepare the data directory (owned by uid/gid 1000, matching appuser/litestream):
-#        mkdir -p deploy/data && sudo chown -R 1000:1000 deploy/data
+#   2. Prepare data directories (owned by uid/gid 1000, matching appuser):
+#        mkdir -p deploy/data/rclone deploy/data/objects && sudo chown -R 1000:1000 deploy/data
+#      Place your rclone.conf at deploy/data/rclone/rclone.conf (chmod 600).
 #   3. Start (pulls the CI-built image, never builds on the VPS):
 #        cd deploy && docker compose pull && docker compose up -d --no-build
 #      For local development, build the image from source instead:
@@ -16,17 +17,23 @@ services:
     restart: unless-stopped
     user: "1000:1000"
     mem_limit: 512m
+    ports:
+      - "127.0.0.1:${HOST_PORT:-6789}:6789"
     environment:
-      - BIND_ADDR=0.0.0.0:8080
+      - BIND_ADDR=0.0.0.0:6789
       - DATABASE_PATH=/data/library.db
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in deploy/.env}
       - BOOTSTRAP_TOKEN=${BOOTSTRAP_TOKEN:-}
       - COOKIE_SECURE=true
-      - STORAGE_BACKEND=r2
-      - R2_ENDPOINT=${R2_ENDPOINT:?Set R2_ENDPOINT in deploy/.env}
-      - R2_BUCKET=${R2_BUCKET:?Set R2_BUCKET in deploy/.env}
-      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:?Set R2_ACCESS_KEY_ID in deploy/.env}
-      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:?Set R2_SECRET_ACCESS_KEY in deploy/.env}
+      - STORAGE_BACKEND=local
+      - LOCAL_STORAGE_DIR=/data/objects
+      - UPLOAD_CHUNK_BYTES=${UPLOAD_CHUNK_BYTES:-20971520}
+      - ARCHIVE_BACKEND=${ARCHIVE_BACKEND:-rclone}
+      - ARCHIVE_RCLONE_REMOTE=${ARCHIVE_RCLONE_REMOTE:-gdrive-crypt}
+      - ARCHIVE_RCLONE_CONFIG=/data/rclone/rclone.conf
+      - ARCHIVE_BWLIMIT=${ARCHIVE_BWLIMIT:-10M}
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+      - COLD_EVICT_AFTER_DAYS=${COLD_EVICT_AFTER_DAYS:-14}
     volumes:
       - ./data:/data
     logging:
@@ -34,46 +41,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    networks:
-      - library_net
-
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: library-cloudflared
-    restart: unless-stopped
-    mem_limit: 128m
-    command: tunnel --no-autoupdate run
-    environment:
-      - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN in deploy/.env}
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    networks:
-      - library_net
-
-  litestream:
-    image: litestream/litestream:latest
-    container_name: library-litestream
-    restart: unless-stopped
-    user: "1000:1000"
-    mem_limit: 128m
-    command: replicate
-    volumes:
-      - ./data:/data
-      - ./litestream.yml:/etc/litestream.yml:ro
-    environment:
-      - BACKUP_R2_BUCKET=${BACKUP_R2_BUCKET:?Set BACKUP_R2_BUCKET in deploy/.env}
-      - R2_ENDPOINT=${R2_ENDPOINT:?Set R2_ENDPOINT in deploy/.env}
-      - LITESTREAM_ACCESS_KEY_ID=${BACKUP_R2_ACCESS_KEY_ID:?Set BACKUP_R2_ACCESS_KEY_ID in deploy/.env}
-      - LITESTREAM_SECRET_ACCESS_KEY=${BACKUP_R2_SECRET_ACCESS_KEY:?Set BACKUP_R2_SECRET_ACCESS_KEY in deploy/.env}
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-networks:
-  library_net:
-    driver: bridge

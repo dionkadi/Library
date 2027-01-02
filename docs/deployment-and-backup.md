@@ -1,10 +1,12 @@
-# VPS 生产部署与 Google Drive 自动加密备份指南
+# VPS 生产部署与 Google Drive 冷热分层备份指南
 
-> 适用环境：**1 vCPU / 2 GB RAM / 30 GB SSD VPS** + **Cloudflare（Tunnel + R2 + CDN）** + **Google Drive（端到端加密自动备份）**。
+> 适用环境：**1 vCPU / 2 GB RAM / 30 GB SSD VPS** + **宿主机 `cloudflared`（Cloudflare Tunnel + CDN）** + **本地磁盘热存储 + 容器内置 `rclone` 加密归档到 Google Drive**。
+>
+> 本方案**不再依赖 Cloudflare R2 与 Litestream**，彻底消除 R2 计费与超额风险；大文件上传自动走 **20 MiB 分片直传**，安全绕过 Cloudflare 免费版 100 MB 单请求限制。
 
 ---
 
-## 一、VPS 宿主机初始化（防 OOM、防爆盘、零端口暴露）
+## 一、VPS 宿主机初始化（防 OOM、防爆盘、零公网端口暴露）
 
 ### 1. 安装 Docker 与基础工具
 ```bash
@@ -26,222 +28,180 @@ echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swap.conf
 sudo sysctl --system
 ```
 
-### 3. 防火墙收敛（关闭公网 80 / 443）
+### 3. 防火墙收敛（关闭公网 80 / 443 / 6789）
+应用容器仅映射 `127.0.0.1:6789`，不要在公网放行 `80`、`443` 或 `6789`：
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw allow 22/tcp   # 若 SSH 也走 Cloudflare Tunnel，可一并关闭 22
+sudo ufw deny 80/tcp
+sudo ufw deny 443/tcp
+sudo ufw deny 6789/tcp
 sudo ufw enable
 ```
 
 ### 4. 创建部署目录并设置 UID 1000 权限
-`library` 与 `litestream` 容器均以 `1000:1000` 运行，务必提前创建数据目录并授权，否则 SQLite 无法写入：
+`library` 容器以 `user: "1000:1000"` 运行，务必提前创建 `/opt/books/data/{objects,rclone}` 并授权给 `1000:1000`，否则 SQLite、本地电子书对象或 `rclone.conf` Token 刷新将无法写入：
 ```bash
-sudo mkdir -p /opt/books/data
+sudo mkdir -p /opt/books/data/objects /opt/books/data/rclone
 sudo chown -R 1000:1000 /opt/books
 ```
 
 ---
 
-## 二、Cloudflare 侧 4 步配置
+## 二、复用宿主机 `cloudflared` 与 Cloudflare 缓存规则
 
-### 1. 创建两个私有 R2 Bucket
-1. 进入 Cloudflare Dashboard → **R2 Object Storage**：
-   - **主书库桶**（如 `personal-library`）：存放 EPUB / PDF 源文件与 WebP 封面，保持**完全私有**。
-   - **数据库备份桶**（如 `personal-library-backup`）：供 Litestream 秒级备份 SQLite WAL，保持**完全私有**。
-2. 为主书库桶配置 **CORS Policy**（支持浏览器直传与 PDF.js Range 分片加载）：
-```json
-[
-  {
-    "AllowedOrigins": ["https://books.yourdomain.com"],
-    "AllowedMethods": ["GET", "PUT", "HEAD"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["ETag", "Accept-Ranges", "Content-Range", "Content-Length"],
-    "MaxAgeSeconds": 3600
-  }
-]
-```
-3. 按最小权限分别创建 2 个 **R2 API Token**（主桶读写 Token、备份桶读写 Token），并记下 S3 Endpoint：`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`。
+### 1. 宿主机 `cloudflared` 指向 `127.0.0.1:6789`
+无需在 Docker Compose 中再启动 `cloudflared` 容器，直接复用宿主机已有的 `cloudflared`：
+1. 在 **Cloudflare Zero Trust** → **Networks** → **Tunnels**（或本地 `config.yml`）中，将域名 `books.yourdomain.com` 的 **Public Hostname** Service 设为：
+   - **Type**：`HTTP`
+   - **URL**：`127.0.0.1:6789`
+2. 保存后确认宿主机的 `cloudflared` 服务运行正常（`sudo systemctl status cloudflared`）。
 
-### 2. 创建 Cloudflare Tunnel
-1. 进入 **Cloudflare Zero Trust** → **Networks** → **Tunnels** → **Create a tunnel**（Cloudflared）。
-2. 复制 **`CF_TUNNEL_TOKEN`**。
-3. 在 **Public Hostname** 绑定 `books.yourdomain.com` → Service `HTTP` → `library:8080`。
+> **说明**：本地存储模式下，客户端上传与下载默认使用相对路径 `/api/storage/direct/{token}`，由当前 HTTPS 域名直接经 `cloudflared` 转发到 `127.0.0.1:6789`，无需配置额外域名的 CORS 或 `PUBLIC_BASE_URL`。
 
-### 3. 配置 Cloudflare Cache Rules
+### 2. 配置 Cloudflare Cache Rules
 在域名面板 → **Caching** → **Cache Rules** 添加两条规则：
 1. **静态产物长缓存**：`URI Path starts with /assets/` → Eligible for cache，尊重源站 `Cache-Control`（1 年 `immutable`）。
 2. **跳过私有与动态 API**：`URI Path starts with /api/` → **Bypass cache**（私有封面通过浏览器/PWA `private, immutable` 本地缓存，不进入公共边缘）。
 
 ---
 
-## 三、CI 出包与 VPS 上线
+## 三、配置 `rclone` Google Drive 加密归档（全新安装 / 已有配置迁移）
 
-> **重要**：严禁在 1C 2G VPS 上原地 `cargo build`。请由 `.github/workflows/ci.yml` 自动构建并推送镜像至 `ghcr.io/<owner>/personal-library:latest`。
+容器内部通过 `rclone`（配置路径 `/data/rclone/rclone.conf`，对应宿主机 `/opt/books/data/rclone/rclone.conf`）执行**加密备份、14 天冷书淘汰与按需回源**。
 
-### 1. 拉取权限（仅私有仓库需要）
+### 场景 A：全新配置 `rclone`（尚未配置过 Google Drive）
+1. 在**本地有浏览器的电脑**安装 `rclone`（推荐在 Google Cloud Console 创建自己的 Desktop App OAuth Client ID，避免共享限速），获取授权 Token：
+   ```bash
+   rclone authorize "drive" "<YOUR_CLIENT_ID>" "<YOUR_CLIENT_SECRET>"
+   ```
+2. 在 VPS 上执行 `rclone config`，依次创建两个 Remote：
+   - **`gdrive`**：类型 `drive`，填入 `client_id` / `client_secret`，选择“Use auto config? **n**”，粘贴上一步输出的 JSON Token。
+   - **`gdrive-crypt`**：类型 `crypt`（NaCl SecretBox XSalsa20+Poly1305，加密文件内容、文件名与目录名）：
+     - `remote`：`gdrive:backups/personal-library`
+     - `filename_encryption`：`standard`
+     - `directory_name_encryption`：`true`
+     - 设置强随机 `password` 和 `password2`（salt）。
+3. 复制到数据卷并授权 UID 1000：
+   ```bash
+   cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
+   sudo chown -R 1000:1000 /opt/books/data
+   chmod 600 /opt/books/data/rclone/rclone.conf
+   ```
+4. 验证连通性：
+   ```bash
+   rclone --config /opt/books/data/rclone/rclone.conf lsd gdrive-crypt:
+   ```
+
+> **重要**：请务必将 `rclone.conf` 与加密口令备份至离线密码管理器！丢失 `password` / `password2` 将无法解密 Google Drive 上的任何电子书与数据库快照。
+
+### 场景 B：从宿主机旧版 `rclone.conf` 与 `books-backup.timer` 平滑迁移
+如果你已经在宿主机上配置过 `~/.config/rclone/rclone.conf`（内含 `gdrive` 与 `gdrive-crypt`）及 `books-backup.timer`，请按以下步骤平滑迁移：
+
+1. **迁移 `rclone.conf` 到容器数据卷并授权 UID 1000**（原 `~/.config/rclone/rclone.conf` 可保留作离线备份，`gdrive` 与 `gdrive-crypt` 无需任何改动）：
+   ```bash
+   mkdir -p /opt/books/data/rclone /opt/books/data/objects
+   cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
+   sudo chown -R 1000:1000 /opt/books/data
+   chmod 600 /opt/books/data/rclone/rclone.conf
+   ```
+2. **停用宿主机旧 `books-backup.timer`（必须执行）**：
+   旧脚本使用 `rclone sync`，若不关闭，一旦本地冷书被淘汰删除，宿主机 `rclone sync` 会误把 Google Drive 上的归档备份一并删掉，且会与容器内 `rclone` 争抢刷新 OAuth Token：
+   ```bash
+   sudo systemctl disable --now books-backup.timer
+   ```
+3. **（可选，仅当旧 Cloudflare R2 主桶中已有电子书）一次性拷回本地磁盘**：
+   ```bash
+   rclone copy r2:personal-library /opt/books/data/objects --transfers 4
+   sudo chown -R 1000:1000 /opt/books/data/objects
+   ```
+
+---
+
+## 四、CI 镜像部署与管理后台验收
+
+> **重要**：严禁在 1C 2G VPS 上原地 `cargo build`。生产镜像由 `.github/workflows/ci.yml` 自动构建（内置 `web/dist` 与 `rclone`）并推送至 `ghcr.io/<owner>/personal-library:latest`。
+
+### 1. 登录镜像仓库（仅私有仓库需要）
 ```bash
 echo "<YOUR_GITHUB_PAT>" | docker login ghcr.io -u <YOUR_GITHUB_USERNAME> --password-stdin
 ```
 
 ### 2. 复制部署文件并填写 `.env`
-将仓库中的 `deploy/docker-compose.yml`、`deploy/litestream.yml` 和 `deploy/.env.example` 复制到 `/opt/books/`：
+将仓库中的 `deploy/docker-compose.yml` 与 `deploy/.env.example` 复制到 `/opt/books/`（不再需要 `litestream.yml`）：
 ```bash
 cd /opt/books
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env，用 `openssl rand -hex 32` 生成 JWT_SECRET，用 `openssl rand -hex 16` 生成一次性 BOOTSTRAP_TOKEN
 ```
+编辑 `/opt/books/.env`：
+- `GHCR_OWNER`：GitHub 用户名或组织名（全小写）。
+- `JWT_SECRET`：用 `openssl rand -hex 32` 生成（至少 32 位）。
+- `BOOTSTRAP_TOKEN`：用 `openssl rand -hex 16` 生成一次性初始化令牌。
+- 其余默认参数：`HOST_PORT=6789`、`UPLOAD_CHUNK_BYTES=20971520`（20 MiB）、`ARCHIVE_BACKEND=rclone`、`ARCHIVE_RCLONE_REMOTE=gdrive-crypt`、`ARCHIVE_BWLIMIT=10M`、`BACKUP_INTERVAL_HOURS=24`、`COLD_EVICT_AFTER_DAYS=14`。
 
-### 3. 启动服务与初始化管理员
+### 3. 启动容器并初始化管理员
 ```bash
 cd /opt/books
 docker compose pull
 docker compose up -d --no-build
 docker compose logs -f --tail=50
 ```
-1. 访问 `https://books.yourdomain.com`，切换到 **「初始化」** Tab，凭 `BOOTSTRAP_TOKEN` 创建首位管理员账号。
-2. **安全收尾**：编辑 `/opt/books/.env` 清空 `BOOTSTRAP_TOKEN`，执行 `docker compose up -d --no-build library` 永久关闭初始化入口。
+1. 首次部署：访问 `https://books.yourdomain.com`，切换到 **「初始化」** Tab，凭 `BOOTSTRAP_TOKEN` 创建首位管理员账号；完成后清空 `/opt/books/.env` 中的 `BOOTSTRAP_TOKEN` 并执行 `docker compose up -d --no-build library` 永久关闭初始化入口。
+2. 验收：用管理员账号登录进入 **管理后台** → **「存储与备份」** 卡片，点击 **「立即备份与清理」**，随后检查容器日志与 Google Drive 内容：
+   ```bash
+   docker compose logs --tail=50 library
+   rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
+   rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:books/
+   ```
 
 ---
 
-## 四、自动端到端加密备份到 Google Drive
+## 五、自动备份、14 天冷书淘汰与按需回源说明
 
-本方案实现跨云 **3-2-1 备份**：
-- **SQLite 数据库**：Litestream 实时同步至独立 R2 备份桶（秒级 RPO）+ 每日 `sqlite3 .backup` 一致性快照端到端加密归档至 Google Drive（保留 30 天历史版本）。
-- **R2 电子书文件**：`rclone sync` 内存流式直传至加密 Google Drive（**零 VPS 30 GB 硬盘占用**），并配合 `--backup-dir` 防误删覆盖。
-
-> **警告**：切勿直接 `cp` 正在运行的 SQLite WAL 文件，必须使用 `sqlite3 .backup` 生成事务一致性快照。
-
-### 第 1 步：在本地电脑完成 Google Drive OAuth 授权（适配无桌面 VPS）
-1. *(推荐)* 在 Google Cloud Console 启用 Google Drive API 并创建 Desktop App 类型的 OAuth Client ID（避免 rclone 共享 ID 限速）。
-2. 在**本地有浏览器的电脑**安装 `rclone`，执行并复制输出的 JSON Token：
-```bash
-rclone authorize "drive" "<YOUR_CLIENT_ID>" "<YOUR_CLIENT_SECRET>"
-```
-
-### 第 2 步：在 VPS 上配置 3 个 Rclone Remote
-在 VPS 上执行 `rclone config` 配置：
-1. **`r2`**：类型 `s3`（Cloudflare），填写主书库桶的 Key / Secret 与 `endpoint`。
-2. **`gdrive`**：类型 `drive`，填入 `client_id`/`client_secret`，选择“Use auto config? **n**”，粘贴第 1 步获取的 JSON Token。
-3. **`gdrive-crypt`**：类型 `crypt`（NaCl SecretBox XSalsa20+Poly1305，加密文件内容、文件名与目录名）：
-   - `remote`: `gdrive:backups/personal-library`
-   - `filename_encryption`: `standard`
-   - `directory_name_encryption`: `true`
-   - 设置强随机 `password` 和 `password2`（salt）。
-
-> **务必将 `~/.config/rclone/rclone.conf` 与加密口令备份到离线密码管理器！丢失口令将无法解密 Google Drive 上的任何文件。**
-
-验证配置：
-```bash
-rclone lsd r2:personal-library
-rclone lsd gdrive-crypt:
-```
-
-### 第 3 步：创建每日自动加密备份脚本 `/opt/books/backup-to-gdrive.sh`
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-DATE=$(date +%Y-%m-%d)
-TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-DB_PATH="/opt/books/data/library.db"
-TMP_SNAP="/tmp/library-${TIMESTAMP}.db"
-TMP_GZ="${TMP_SNAP}.gz"
-
-cleanup() {
-  rm -f "${TMP_SNAP}" "${TMP_GZ}"
-}
-trap cleanup EXIT
-
-echo "[$(date -Is)] 1. Creating consistent SQLite snapshot..."
-sqlite3 "${DB_PATH}" ".timeout 5000" ".backup '${TMP_SNAP}'"
-sqlite3 "${TMP_SNAP}" "PRAGMA integrity_check;" | grep -qx "ok"
-gzip -6 "${TMP_SNAP}"
-
-echo "[$(date -Is)] 2. Uploading encrypted DB snapshot to Google Drive..."
-rclone copyto "${TMP_GZ}" "gdrive-crypt:db/library-${TIMESTAMP}.db.gz" \
-  --transfers 1 --retries 3
-
-echo "[$(date -Is)] 3. Pruning DB snapshots older than 30 days..."
-rclone delete "gdrive-crypt:db/" --min-age 30d
-
-echo "[$(date -Is)] 4. Streaming encrypted R2 library sync to Google Drive..."
-rclone sync "r2:personal-library" "gdrive-crypt:books" \
-  --backup-dir "gdrive-crypt:trash/${DATE}" \
-  --transfers 2 \
-  --checkers 4 \
-  --bwlimit 10M \
-  --fast-list \
-  --retries 3
-
-echo "[$(date -Is)] 5. Pruning trash older than 60 days..."
-rclone delete "gdrive-crypt:trash/" --min-age 60d
-rclone rmdirs "gdrive-crypt:trash/" --leave-root
-
-echo "[$(date -Is)] Backup finished successfully."
-```
-
-赋权并手动试跑：
-```bash
-chmod 700 /opt/books/backup-to-gdrive.sh
-/opt/books/backup-to-gdrive.sh
-```
-
-### 第 4 步：配置 `systemd timer` 每日凌晨自动执行
-
-创建 `/etc/systemd/system/books-backup.service`：
-```ini
-[Unit]
-Description=Encrypted Personal Library Backup to Google Drive
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-User=root
-ExecStart=/opt/books/backup-to-gdrive.sh
-Nice=15
-IOSchedulingClass=idle
-```
-
-创建 `/etc/systemd/system/books-backup.timer`：
-```ini
-[Unit]
-Description=Daily Encrypted Backup of Personal Library
-
-[Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=15m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-启用并检查日志：
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now books-backup.timer
-sudo systemctl list-timers books-backup.timer
-journalctl -u books-backup.service -n 50 --no-pager
-```
+- **只增不删的备份逻辑（绝不使用 `rclone sync`）**：容器按 `BACKUP_INTERVAL_HOURS`（默认 24 小时）定时运行维护任务，使用 `rclone copyto` 将未备份电子书正文与封面上传至 `gdrive-crypt:books/{storage_key}`，并通过 SQLite 原生 `VACUUM INTO` + gzip 流式压缩生成事务一致性快照上传至 `gdrive-crypt:db/library-YYYYMMDD-HHMMSS.db.gz`（保留最近 30 天）。
+- **14 天冷书安全淘汰与三重保护**：当 `parse_status = 'ready'` 的书在本地超过 `COLD_EVICT_AFTER_DAYS`（默认 14 天）未被打开或同步阅读进度时，先校验：
+  1. 已存在本地备份标记 `backed_up_at`；
+  2. 通过 `rclone lsjson --stat` 确认远端文件存在且字节数与 `size_bytes` 完全一致；
+  3. 在 SQLite 写事务内再次核对 `last_accessed_at` 未被并发阅读刷新。
+  全部通过后才将 `storage_tier` 标记为 `'cold'` 并删除本地正文文件。**封面（`cover_key`）永远保留在本地**，书架浏览保持零延迟。
+- **按需无缝回源**：
+  - 已离线缓存到浏览器 OPFS 的书直接秒开，零网络请求。
+  - 未缓存的冷书在打开时，后端返回 `202 Accepted` 并在后台通过 `rclone copyto`（Singleflight 去重 + 单并发限流）拉回 `/data/objects`，前端显示「正在从 Google Drive 取回电子书，请稍候…」并自动轮询直到就绪后无缝打开。
+- **回收站与分片残片 GC**：被用户删除且无引用超过 30 天的书籍，会通过 `rclone moveto` 移入 `gdrive-crypt:trash/YYYY-MM-DD/` 保留 60 天；超过 24 小时未完成的临时上传分片（`.part`）会自动清理。
+- **20 MiB 分片直传**：大于 `UPLOAD_CHUNK_BYTES`（默认 20 MiB）的电子书会在浏览器端自动切片逐片上传并在服务端校验 SHA-256 后原子落盘，绕过 Cloudflare 免费版 100 MB 单请求限制。
 
 ---
 
-## 五、灾难恢复演练
+## 六、灾难恢复演练
 
+### 1. 恢复 SQLite 数据库快照
 ```bash
-# 1. 查看加密归档的数据库历史快照（自动透明解密文件名）
-rclone ls gdrive-crypt:db/
+# 1. 查看已加密归档的数据库历史快照（自动透明解密文件名）
+rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
 
-# 2. 拉取并校验最新快照
-rclone copyto gdrive-crypt:db/library-20270101-033000.db.gz ./restore.db.gz
-gunzip restore.db.gz
-sqlite3 restore.db "PRAGMA integrity_check;"
-# 输出 ok 后覆盖至 /opt/books/data/library.db 并执行 sudo chown 1000:1000 /opt/books/data/library.db
+# 2. 拉取、解压并校验最新快照
+rclone --config /opt/books/data/rclone/rclone.conf copyto gdrive-crypt:db/library-20270101-033000.db.gz /tmp/restore.db.gz
+gunzip /tmp/restore.db.gz
+sqlite3 /tmp/restore.db "PRAGMA integrity_check;"
+# 确认输出为 ok
 
-# 3. 如需从 Google Drive 恢复 R2 主书库
-rclone sync gdrive-crypt:books r2:new-personal-library --transfers 4 --fast-list
+# 3. 停服后替换数据库（务必清理旧 -wal / -shm 文件并修正 UID 1000 权限）
+cd /opt/books && docker compose stop library
+cp /opt/books/data/library.db /opt/books/data/library.db.bak.$(date +%s) 2>/dev/null || true
+rm -f /opt/books/data/library.db-wal /opt/books/data/library.db-shm
+mv /tmp/restore.db /opt/books/data/library.db
+sudo chown 1000:1000 /opt/books/data/library.db
 ```
+
+### 2. 恢复电子书对象文件到 `/opt/books/data/objects`
+```bash
+# 将 Google Drive 中的加密电子书与封面全量拷贝回本地对象目录
+rclone --config /opt/books/data/rclone/rclone.conf copy gdrive-crypt:books /opt/books/data/objects --transfers 4
+sudo chown -R 1000:1000 /opt/books/data/objects
+
+# 重启容器
+cd /opt/books && docker compose up -d --no-build
+```
+> 若新 VPS 磁盘紧张，也可只恢复封面或等待用户打开冷书时自动按需回源（前提是数据库已恢复且书中 `backed_up_at` 记录存在，后台本地文件缺失自愈机制会自动从 `gdrive-crypt:books/` 拉取）。

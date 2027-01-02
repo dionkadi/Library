@@ -1,9 +1,0 @@
-dbs:
-  - path: /data/library.db
-    replica:
-      type: s3
-      bucket: ${BACKUP_R2_BUCKET}
-      path: library.db
-      endpoint: ${R2_ENDPOINT}
-      region: auto
-      sync-interval: 5s
