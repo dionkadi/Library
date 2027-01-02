@@ -42,6 +42,9 @@ pub struct UploadInitOutput {
     pub book_id: Option<String>,
     pub book_upload: Option<PresignedUrl>,
     pub cover_upload: Option<PresignedUrl>,
+    pub upload_mode: String,
+    pub chunk_size_bytes: Option<u64>,
+    pub total_chunks: Option<u32>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -102,6 +105,38 @@ impl LibraryService {
         Ok(ver)
     }
 
+    async fn presign_book_upload(
+        &self,
+        storage_key: &str,
+        file_id: &str,
+        content_type: &str,
+        size_bytes: u64,
+    ) -> Result<(PresignedUrl, String, Option<u64>, Option<u32>), AppError> {
+        if let Some(cs) = self.storage.chunk_size_bytes() {
+            if cs > 0 && size_bytes > cs {
+                let total_chunks = u32::try_from(size_bytes.div_ceil(cs))
+                    .map_err(|_| AppError::PayloadTooLarge("file requires too many chunks".into()))?;
+                let signed = self
+                    .storage
+                    .presign_chunked_put(
+                        storage_key,
+                        file_id,
+                        size_bytes,
+                        cs,
+                        total_chunks,
+                        Duration::from_secs(3600),
+                    )
+                    .await?;
+                return Ok((signed, "chunked".into(), Some(cs), Some(total_chunks)));
+            }
+        }
+        let signed = self
+            .storage
+            .presign_put(storage_key, content_type, size_bytes, Duration::from_secs(900))
+            .await?;
+        Ok((signed, "direct".into(), None, None))
+    }
+
     pub async fn upload_init(&self, user_id: &str, input: UploadInitInput) -> Result<UploadInitOutput, AppError> {
         if input.sha256.len() != 64 || !input.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AppError::BadRequest("sha256 must be 64 hex chars".into()));
@@ -150,6 +185,9 @@ impl LibraryService {
                 book_id: Some(book_id),
                 book_upload: None,
                 cover_upload: None,
+                upload_mode: "direct".into(),
+                chunk_size_bytes: None,
+                total_chunks: None,
             });
         }
 
@@ -185,9 +223,8 @@ impl LibraryService {
             .await?;
 
             let content_type = if format == "epub" { "application/epub+zip" } else { "application/pdf" };
-            let book_upload = self
-                .storage
-                .presign_put(&storage_key, content_type, input.size_bytes, Duration::from_secs(900))
+            let (book_upload, upload_mode, chunk_size_bytes, total_chunks) = self
+                .presign_book_upload(&storage_key, &file_id, content_type, input.size_bytes)
                 .await?;
             let cover_upload = match effective_cover_key {
                 Some(ref ck) => Some(
@@ -204,6 +241,9 @@ impl LibraryService {
                 book_id: None,
                 book_upload: Some(book_upload),
                 cover_upload,
+                upload_mode,
+                chunk_size_bytes,
+                total_chunks,
             });
         }
 
@@ -228,9 +268,8 @@ impl LibraryService {
         .map_err(|_| AppError::Conflict("upload with same sha256 already in progress".into()))?;
 
         let content_type = if input.format == "epub" { "application/epub+zip" } else { "application/pdf" };
-        let book_upload = self
-            .storage
-            .presign_put(&storage_key, content_type, input.size_bytes, Duration::from_secs(900))
+        let (book_upload, upload_mode, chunk_size_bytes, total_chunks) = self
+            .presign_book_upload(&storage_key, &file_id, content_type, input.size_bytes)
             .await?;
         let cover_upload = match cover_key {
             Some(ref ck) => Some(
@@ -247,17 +286,21 @@ impl LibraryService {
             book_id: None,
             book_upload: Some(book_upload),
             cover_upload,
+            upload_mode,
+            chunk_size_bytes,
+            total_chunks,
         })
     }
 
     pub async fn upload_complete(&self, user_id: &str, file_id: &str, filename: &str) -> Result<String, AppError> {
-        let (storage_key, expected_size, cover_key, uploaded_by): (
+        let (storage_key, expected_size, cover_key, uploaded_by, sha256): (
             String,
             i64,
             Option<String>,
             Option<String>,
+            String,
         ) = sqlx::query_as(
-            "SELECT storage_key, size_bytes, cover_key, uploaded_by FROM book_files
+            "SELECT storage_key, size_bytes, cover_key, uploaded_by, sha256 FROM book_files
              WHERE id = ?1 AND parse_status = 'uploading'",
         )
         .bind(file_id)
@@ -272,14 +315,9 @@ impl LibraryService {
             }
         }
 
-        let meta = self
-            .storage
-            .head(&storage_key)
-            .await?
-            .ok_or_else(|| AppError::BadRequest("book file not found in storage".into()))?;
-        if meta.size_bytes as i64 != expected_size {
-            return Err(AppError::BadRequest("uploaded file size mismatch".into()));
-        }
+        self.storage
+            .finalize_upload(&storage_key, file_id, expected_size as u64, &sha256)
+            .await?;
         if let Some(ref ck) = cover_key {
             if self.storage.head(ck).await?.is_none() {
                 return Err(AppError::BadRequest("client cover missing in storage".into()));
@@ -295,11 +333,13 @@ impl LibraryService {
         let now = now_ms();
 
         let mut tx = self.pools.write.begin().await?;
-        sqlx::query("UPDATE book_files SET parse_status = 'pending', updated_at = ?1 WHERE id = ?2")
-            .bind(now)
-            .bind(file_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE book_files SET parse_status = 'pending', last_accessed_at = ?1, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO books (id, file_id, title, metadata_source, created_at, updated_at)
              VALUES (?1, ?2, ?3, 'embedded', ?4, ?4)",

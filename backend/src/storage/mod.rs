@@ -51,6 +51,44 @@ pub trait Storage: Send + Sync {
     async fn download_to_file(&self, key: &str, dest: &Path) -> Result<(), AppError>;
     async fn open_stream(&self, key: &str, range: Option<&str>) -> Result<StreamedObject, AppError>;
     async fn delete(&self, key: &str) -> Result<(), AppError>;
+
+    fn chunk_size_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    async fn presign_chunked_put(
+        &self,
+        key: &str,
+        _upload_id: &str,
+        size_bytes: u64,
+        _chunk_size: u64,
+        _total_chunks: u32,
+        ttl: Duration,
+    ) -> Result<PresignedUrl, AppError> {
+        self.presign_put(key, "application/octet-stream", size_bytes, ttl)
+            .await
+    }
+
+    async fn finalize_upload(
+        &self,
+        key: &str,
+        _upload_id: &str,
+        expected_size: u64,
+        _expected_sha256: &str,
+    ) -> Result<(), AppError> {
+        let meta = self
+            .head(key)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("book file not found in storage".into()))?;
+        if meta.size_bytes != expected_size {
+            return Err(AppError::BadRequest("uploaded file size mismatch".into()));
+        }
+        Ok(())
+    }
+
+    async fn cleanup_stale_chunks(&self, _max_age_ms: i64) -> Result<usize, AppError> {
+        Ok(0)
+    }
 }
 
 pub fn validate_key(key: &str) -> Result<(), AppError> {
@@ -65,18 +103,24 @@ pub struct StorageBundle {
     pub local: Option<Arc<local::LocalDiskStorage>>,
 }
 
-pub fn build_storage(cfg: &StorageBackendConfig) -> Result<StorageBundle, AppError> {
+pub fn build_storage(
+    cfg: &StorageBackendConfig,
+    upload_chunk_bytes: u64,
+) -> Result<StorageBundle, AppError> {
     match cfg {
         StorageBackendConfig::Local {
             root_dir,
             public_base_url,
             hmac_secret,
         } => {
-            let local = Arc::new(local::LocalDiskStorage::new(
-                PathBuf::from(root_dir),
-                public_base_url.clone(),
-                hmac_secret.clone(),
-            ));
+            let local = Arc::new(
+                local::LocalDiskStorage::new(
+                    PathBuf::from(root_dir),
+                    public_base_url.clone(),
+                    hmac_secret.clone(),
+                )
+                .with_chunk_size(upload_chunk_bytes),
+            );
             Ok(StorageBundle {
                 storage: local.clone(),
                 local: Some(local),

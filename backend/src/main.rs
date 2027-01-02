@@ -44,7 +44,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = Config::from_env()?;
     let pools = DbPools::connect(&cfg.database_path).await?;
-    let storage_bundle = build_storage(&cfg.storage)?;
+    let storage_bundle = build_storage(&cfg.storage, cfg.upload_chunk_bytes)?;
 
     let jobs = Arc::new(JobRunner::new(pools.clone(), storage_bundle.storage.clone()));
     jobs.clone().spawn_background();

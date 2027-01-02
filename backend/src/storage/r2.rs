@@ -208,4 +208,8 @@ impl Storage for R2Storage {
         }
         Ok(())
     }
+
+    fn chunk_size_bytes(&self) -> Option<u64> {
+        None
+    }
 }
