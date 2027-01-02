@@ -120,6 +120,10 @@ export async function apiFetchBlob(path: string, allowRetry = true): Promise<Blo
     }
   }
 
+  if (res.status === 202) {
+    throw new ApiError(202, 'RESTORING', '书籍正在从 Google Drive 取回，请稍后重试');
+  }
+
   if (!res.ok) {
     throw new ApiError(res.status, 'HTTP_ERROR', `Request failed with status ${res.status}`);
   }

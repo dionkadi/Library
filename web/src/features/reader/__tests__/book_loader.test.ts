@@ -221,4 +221,34 @@ describe('apiClient 202 Accepted handling', () => {
     );
     expect(result).toEqual({ status: 'restoring', retry_after_ms: 2000 });
   });
+
+  it('rejects 202 restoring response in apiFetchBlob and does not poison OPFS cache', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ status: 'restoring', retry_after_ms: 2000 }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+
+    await expect(apiClient.fetchBlob('/api/books/b-cold/file')).rejects.toMatchObject({
+      status: 202,
+      code: 'RESTORING',
+      message: '书籍正在从 Google Drive 取回，请稍后重试',
+    });
+
+    const putCached = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      loadBookSource('b-cold', 'epub', {
+        getCached: vi.fn().mockResolvedValue(null),
+        putCached,
+        getSignedUrl: vi.fn().mockRejectedValue(new Error('transient file-url failure')),
+        fetchDirect: vi.fn(),
+        fetchProxyBlob: (id) => apiClient.fetchBlob(`/api/books/${id}/file`),
+      }),
+    ).rejects.toMatchObject({ status: 202, code: 'RESTORING' });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(putCached).not.toHaveBeenCalled();
+  });
 });

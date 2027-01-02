@@ -99,12 +99,20 @@ function formatAuthors(authorsJson: string): string {
   }
 }
 
-function BookCoverImpl({ book, isCached }: { book: LocalUserBook; isCached?: boolean }) {
+function BookCoverImpl({
+  book,
+  isCached,
+  compact,
+}: {
+  book: LocalUserBook;
+  isCached?: boolean;
+  compact?: boolean;
+}) {
   const coverKey = book.parse_status === 'ready' && book.cover_key ? book.cover_key : null;
   const [coverUrl, setCoverUrl] = useState<string | null>(() => peekCoverUrl(book.book_id, coverKey));
   const title = book.custom_title || book.title;
   const showColdBadge =
-    book.storage_tier === 'cold' && !isCached && book.parse_status === 'ready';
+    !compact && book.storage_tier === 'cold' && !isCached && book.parse_status === 'ready';
 
   useEffect(() => {
     if (!coverKey) {
@@ -200,8 +208,8 @@ function BookCoverImpl({ book, isCached }: { book: LocalUserBook; isCached?: boo
 }
 
 function bookCoverPropsEqual(
-  prev: { book: LocalUserBook; isCached?: boolean },
-  next: { book: LocalUserBook; isCached?: boolean },
+  prev: { book: LocalUserBook; isCached?: boolean; compact?: boolean },
+  next: { book: LocalUserBook; isCached?: boolean; compact?: boolean },
 ) {
   const a = prev.book;
   const b = next.book;
@@ -214,7 +222,8 @@ function bookCoverPropsEqual(
     a.progress_percent === b.progress_percent &&
     a.custom_title === b.custom_title &&
     a.title === b.title &&
-    Boolean(prev.isCached) === Boolean(next.isCached)
+    Boolean(prev.isCached) === Boolean(next.isCached) &&
+    Boolean(prev.compact) === Boolean(next.compact)
   );
 }
 
@@ -1061,6 +1070,9 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
         <ul data-testid="book-list" className="flex flex-col gap-2.5">
           {visibleItems.map(({ book, authors }) => {
             const isPinned = pinnedSet.has(book.book_id);
+            const isCached = cachedBookIds.has(book.book_id);
+            const isCold =
+              book.storage_tier === 'cold' && !isCached && book.parse_status === 'ready';
             const progressPct = Math.round(book.progress_percent * 100);
             return (
               <li key={book.book_id} className="book-card group">
@@ -1070,7 +1082,7 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
                     aria-label={`阅读《${book.custom_title || book.title}》`}
                     className="w-11 shrink-0 focus:outline-none sm:w-12"
                   >
-                    <BookCover book={book} isCached={cachedBookIds.has(book.book_id)} />
+                    <BookCover book={book} isCached={isCached} compact />
                   </Link>
                   <div className="min-w-0 flex-1">
                     <Link to={`/read/${book.book_id}`} className="block focus:outline-none">
@@ -1092,6 +1104,17 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
                           <span className="font-medium text-stone-600">{progressPct}%</span>
                         )}
                         <span>{formatDuration(book.total_read_seconds)}</span>
+                        {isCold && (
+                          <span
+                            data-testid="cold-tier-inline-badge"
+                            title="已归档至 Google Drive，打开时自动取回"
+                            aria-label="已归档至 Google Drive"
+                            className="inline-flex items-center gap-1 text-stone-500"
+                          >
+                            <Cloud className="h-3 w-3 shrink-0" />
+                            <span>已归档</span>
+                          </span>
+                        )}
                       </div>
                     </Link>
                     {book.parse_status === 'failed' && (

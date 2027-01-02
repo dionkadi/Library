@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../../api/client';
 import { localDb, type LocalUserBook } from '../../../sync/db';
 import { BookDetailModal } from '../BookDetailModal';
+import { BookCover } from '../BookshelfPage';
 
 vi.mock('../../../components/Toast', () => ({
   toast: vi.fn(),
@@ -211,5 +212,42 @@ describe('BookDetailModal', () => {
     });
     expect(container.querySelector('[data-testid="shared-title-input"]')).toBeNull();
     expect(container.querySelector('[data-testid="custom-title-input"]')).not.toBeNull();
+  });
+});
+
+describe('BookCover cold-tier badge', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('shows overlay cloud badge for uncached cold ready books and omits it when compact or cached', async () => {
+    const coldBook = makeBook({ storage_tier: 'cold', parse_status: 'ready' });
+
+    await act(async () => {
+      root.render(<BookCover book={coldBook} isCached={false} />);
+    });
+    expect(container.querySelector('[data-testid="cold-tier-badge"]')).not.toBeNull();
+
+    await act(async () => {
+      root.render(<BookCover book={coldBook} isCached={false} compact />);
+    });
+    expect(container.querySelector('[data-testid="cold-tier-badge"]')).toBeNull();
+
+    await act(async () => {
+      root.render(<BookCover book={coldBook} isCached />);
+    });
+    expect(container.querySelector('[data-testid="cold-tier-badge"]')).toBeNull();
   });
 });
