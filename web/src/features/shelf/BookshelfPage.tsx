@@ -18,6 +18,7 @@ import {
   Plus,
   Pencil,
   Cloud,
+  ChevronDown,
 } from 'lucide-react';
 import { v7 as uuidv7 } from 'uuid';
 import {
@@ -151,22 +152,32 @@ function BookCoverImpl({
         />
       ) : (
         <div
-          className="flex h-full w-full flex-col justify-between p-3.5 pl-4"
+          className={`flex h-full w-full flex-col justify-between ${
+            compact ? 'p-1.5 pl-2' : 'p-3.5 pl-4'
+          }`}
           style={{ backgroundColor: palette.bg, color: palette.text }}
         >
           <span
-            className={`text-[10px] font-semibold uppercase tracking-[0.14em] opacity-75 ${
-              showColdBadge ? 'pl-5' : ''
+            className={`font-semibold uppercase opacity-75 ${
+              compact
+                ? 'text-[8px] leading-none tracking-wider'
+                : `text-[10px] tracking-[0.14em] ${showColdBadge ? 'pl-5' : ''}`
             }`}
             style={{ color: palette.accent }}
           >
             {book.format}
           </span>
-          <p className="font-editorial line-clamp-4 break-words [overflow-wrap:anywhere] text-sm font-medium leading-snug">
+          <p
+            className={`font-editorial break-words [overflow-wrap:anywhere] font-medium ${
+              compact
+                ? 'line-clamp-2 text-[10px] leading-tight'
+                : 'line-clamp-4 text-sm leading-snug'
+            }`}
+          >
             {title}
           </p>
           <span
-            className="h-0.5 w-6 rounded-full opacity-70"
+            className={`h-0.5 rounded-full opacity-70 ${compact ? 'w-3' : 'w-6'}`}
             style={{ backgroundColor: palette.accent }}
           />
         </div>
@@ -708,19 +719,25 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
           <label htmlFor="shelf-sort-select" className="sr-only">
             排序方式
           </label>
-          <select
-            id="shelf-sort-select"
-            data-testid="shelf-sort-select"
-            value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as SortMode)}
-            className="min-h-[44px] rounded-xl border border-stone-900/12 bg-white px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-[#A64B2A] focus:ring-2 focus:ring-[#A64B2A]/15 sm:min-h-0"
-          >
-            {SORT_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              id="shelf-sort-select"
+              data-testid="shelf-sort-select"
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as SortMode)}
+              className="h-11 appearance-none rounded-xl border border-stone-900/12 bg-white pl-3 pr-8 text-xs text-stone-700 outline-none focus:border-[#A64B2A] focus:ring-2 focus:ring-[#A64B2A]/15 sm:h-9"
+            >
+              {SORT_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-stone-400"
+            />
+          </div>
 
           <div
             role="group"
@@ -757,7 +774,7 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
             </button>
           </div>
 
-          <div className="relative flex min-w-0 flex-1 items-center sm:w-56 sm:flex-none">
+          <div className="relative flex w-full basis-full min-w-0 items-center sm:w-56 sm:basis-auto sm:flex-none">
             <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-stone-400" />
             <input
               value={query}

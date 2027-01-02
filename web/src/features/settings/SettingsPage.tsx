@@ -436,7 +436,7 @@ export function SettingsPage({
             type="button"
             disabled={cleaning || unpinned.length === 0}
             onClick={() => void handleClearUnpinned()}
-            className="pressable inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200/80 bg-rose-50/60 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-45"
+            className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-rose-200/80 bg-rose-50/60 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-45 sm:min-h-0"
           >
             {cleaning ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -486,7 +486,7 @@ export function SettingsPage({
                     type="button"
                     aria-pressed={item.pinned}
                     onClick={() => void handleTogglePin(item)}
-                    className={`pressable inline-flex min-h-[34px] shrink-0 items-center justify-center gap-1 whitespace-nowrap self-start rounded-lg border px-2.5 py-1.5 text-xs font-medium min-[420px]:self-center ${
+                    className={`pressable inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1 whitespace-nowrap self-start rounded-lg border px-2.5 py-1.5 text-xs font-medium min-[420px]:self-center sm:min-h-[34px] ${
                       item.pinned
                         ? 'border-[#A64B2A]/25 bg-[#F7EBE5]/60 text-[#A64B2A]'
                         : 'border-stone-900/10 bg-white text-stone-600 hover:border-stone-900/20 hover:text-[#1C1917]'

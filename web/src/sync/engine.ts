@@ -28,6 +28,12 @@ export interface SyncTransport {
   }>;
 }
 
+function safeFinitePercent(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : 0;
+}
+
 export class SyncEngine {
   private inFlight: Promise<{ updatedBooks: LocalUserBook[] }> | null = null;
   private epoch = 0;
@@ -71,9 +77,10 @@ export class SyncEngine {
     last_read_at: number;
   }) {
     const device_id = await this.getOrCreateDeviceId();
+    const safePercent = safeFinitePercent(input.progress_percent);
     const localPatch: Partial<LocalUserBook> = {
       progress_anchor_json: input.progress_anchor_json,
-      progress_percent: input.progress_percent,
+      progress_percent: safePercent,
       last_device_id: device_id,
       last_read_at: input.last_read_at,
     };
@@ -90,7 +97,7 @@ export class SyncEngine {
     await localDb.outbox.put({
       id: `progress:${input.book_id}`,
       kind: 'progress',
-      payload: { ...input, device_id },
+      payload: { ...input, progress_percent: safePercent, device_id },
       createdAt: Date.now(),
     });
   }
@@ -174,11 +181,16 @@ export class SyncEngine {
     start_percent: number;
     end_percent: number;
   }) {
-    await localDb.readingSessions.put(session);
+    const sanitized = {
+      ...session,
+      start_percent: safeFinitePercent(session.start_percent),
+      end_percent: safeFinitePercent(session.end_percent),
+    };
+    await localDb.readingSessions.put(sanitized);
     await localDb.outbox.put({
-      id: `session:${session.id}`,
+      id: `session:${sanitized.id}`,
       kind: 'reading_session',
-      payload: { ...session },
+      payload: { ...sanitized },
       createdAt: Date.now(),
     });
   }
@@ -198,11 +210,22 @@ export class SyncEngine {
     const pending = await localDb.outbox.toArray();
     if (pending.length > 0) {
       const payload = {
-        progress: pending.filter((p) => p.kind === 'progress').map((p) => p.payload),
+        progress: pending
+          .filter((p) => p.kind === 'progress')
+          .map((p) => ({
+            ...p.payload,
+            progress_percent: safeFinitePercent(p.payload.progress_percent),
+          })),
         annotations: pending.filter((p) => p.kind === 'annotation').map((p) => p.payload),
         shelves: pending.filter((p) => p.kind === 'shelf').map((p) => p.payload),
         shelf_books: pending.filter((p) => p.kind === 'shelf_book').map((p) => p.payload),
-        reading_sessions: pending.filter((p) => p.kind === 'reading_session').map((p) => p.payload),
+        reading_sessions: pending
+          .filter((p) => p.kind === 'reading_session')
+          .map((p) => ({
+            ...p.payload,
+            start_percent: safeFinitePercent(p.payload.start_percent),
+            end_percent: safeFinitePercent(p.payload.end_percent),
+          })),
       };
       await this.transport.push(payload);
       if (epoch !== this.epoch) return { updatedBooks: [] };

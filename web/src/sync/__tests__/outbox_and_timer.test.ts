@@ -101,4 +101,76 @@ describe('ReadingSessionTracker & SyncEngine', () => {
     expect(updated?.shelf_status).toBe('reading');
     expect(updated?.progress_percent).toBe(0.25);
   });
+
+  it('sanitizes NaN/Infinity percents in ReadingSessionTracker so JSON never emits null', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const emitted: Array<{ startPercent: number; endPercent: number }> = [];
+    const tracker = new ReadingSessionTracker('book-nan', 'dev-1', Number.NaN, (s) => emitted.push(s));
+
+    tracker.recordActivity(Number.NaN);
+    vi.advanceTimersByTime(15_000);
+    tracker.flush(Number.POSITIVE_INFINITY);
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].startPercent).toBe(0);
+    expect(emitted[0].endPercent).toBe(0);
+    expect(JSON.parse(JSON.stringify(emitted[0]))).toEqual({
+      startPercent: 0,
+      endPercent: 0,
+      id: expect.any(String),
+      bookId: 'book-nan',
+      deviceId: 'dev-1',
+      startedAt: 0,
+      endedAt: 15_000,
+      durationSeconds: 15,
+    });
+    vi.useRealTimers();
+  });
+
+  it('sanitizes corrupted NaN/null outbox percentages before push so sync/pull is never bricked', async () => {
+    // Simulate a legacy poisoned outbox entry with null/NaN percents
+    await localDb.outbox.put({
+      id: 'session:s-bad',
+      kind: 'reading_session',
+      payload: {
+        id: 's-bad',
+        book_id: 'b1',
+        device_id: 'dev-1',
+        started_at: 1000,
+        ended_at: 15000,
+        duration_seconds: 14,
+        start_percent: null,
+        end_percent: Number.NaN,
+      },
+      createdAt: 15000,
+    });
+
+    const pushMock = vi.fn().mockResolvedValue({ sync_version: 9 });
+    const pullMock = vi.fn().mockResolvedValue({
+      sync_version: 9,
+      user_books: [],
+      annotations: [],
+      shelves: [],
+      shelf_books: [],
+      reading_sessions: [],
+    });
+
+    const engine = new SyncEngine({ push: pushMock, pull: pullMock });
+    await engine.syncNow();
+
+    expect(pushMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reading_sessions: [
+          expect.objectContaining({
+            id: 's-bad',
+            start_percent: 0,
+            end_percent: 0,
+          }),
+        ],
+      }),
+    );
+    expect(pullMock).toHaveBeenCalledWith(0);
+    expect(await localDb.outbox.count()).toBe(0);
+  });
 });

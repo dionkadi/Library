@@ -273,7 +273,7 @@ export function AdminPage({
                 key={r}
                 type="button"
                 onClick={() => setRole(r)}
-                className={`pressable rounded-lg px-3 py-1.5 font-medium ${
+                className={`pressable inline-flex min-h-[40px] items-center rounded-lg px-3 py-1.5 font-medium sm:min-h-0 ${
                   role === r ? 'bg-white text-[#1C1917] shadow-2xs' : 'text-stone-500'
                 }`}
               >
@@ -292,7 +292,7 @@ export function AdminPage({
                 key={opt.h}
                 type="button"
                 onClick={() => setTtlHours(opt.h)}
-                className={`pressable rounded-lg px-2.5 py-1.5 font-medium ${
+                className={`pressable inline-flex min-h-[40px] items-center rounded-lg px-2.5 py-1.5 font-medium sm:min-h-0 ${
                   ttlHours === opt.h ? 'bg-white text-[#1C1917] shadow-2xs' : 'text-stone-500'
                 }`}
               >
@@ -305,7 +305,7 @@ export function AdminPage({
             type="button"
             disabled={generating}
             onClick={() => void generateInvite()}
-            className="pressable inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-4 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50"
+            className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-4 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50 sm:min-h-0"
           >
             {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
             <span>生成邀请码</span>
@@ -477,7 +477,7 @@ export function AdminPage({
             type="button"
             disabled={startingMaintenance || Boolean(storageStatus?.maintenance_running)}
             onClick={() => void triggerMaintenance()}
-            className="pressable inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50"
+            className="pressable inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50 sm:min-h-0"
           >
             {startingMaintenance || storageStatus?.maintenance_running ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

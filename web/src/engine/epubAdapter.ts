@@ -380,7 +380,11 @@ export class EpubReaderAdapter implements ReaderEngine {
         this.currentSectionIndex = detail.section.current;
       }
       if (!this.relocateCb) return;
-      const fraction = detail.fraction ?? 0;
+      const rawFraction = detail.fraction;
+      const fraction =
+        typeof rawFraction === 'number' && Number.isFinite(rawFraction)
+          ? Math.max(0, Math.min(1, rawFraction))
+          : 0;
       const rendererAny = view.renderer as unknown as { columnCount?: number } | undefined;
       const meta: RelocateMeta = {
         chapterLabel: detail.tocItem?.label?.trim() || undefined,
@@ -1169,7 +1173,11 @@ export class EpubReaderAdapter implements ReaderEngine {
     } catch {
       cfi = '';
     }
-    const fraction = this.view.lastLocation?.fraction ?? 0;
+    const rawFraction = this.view.lastLocation?.fraction;
+    const fraction =
+      typeof rawFraction === 'number' && Number.isFinite(rawFraction)
+        ? Math.max(0, Math.min(1, rawFraction))
+        : 0;
     const rect = range.getBoundingClientRect();
     const frameRect = (doc.defaultView?.frameElement as HTMLElement | null)?.getBoundingClientRect();
     this.selectCb({

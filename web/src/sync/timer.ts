@@ -14,6 +14,12 @@ export interface EmittedReadingSession {
   endPercent: number;
 }
 
+function clampPercent(value: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : 0;
+}
+
 export class ReadingSessionTracker {
   private activeMs = 0;
   private lastTickAt: number | null = null;
@@ -29,8 +35,9 @@ export class ReadingSessionTracker {
     initialPercent: number,
     private readonly onEmit: (session: EmittedReadingSession) => void,
   ) {
-    this.startPercent = initialPercent;
-    this.currentPercent = initialPercent;
+    const safeInitial = clampPercent(initialPercent);
+    this.startPercent = safeInitial;
+    this.currentPercent = safeInitial;
   }
 
   private accumulate(now: number) {
@@ -46,14 +53,15 @@ export class ReadingSessionTracker {
   }
 
   recordActivity(percent: number) {
+    const safePercent = clampPercent(percent);
     const now = Date.now();
     if (this.sessionStartedAt === null) {
       this.sessionStartedAt = now;
-      this.startPercent = percent;
+      this.startPercent = safePercent;
     }
     this.accumulate(now);
     this.lastActivityAt = now;
-    this.currentPercent = percent;
+    this.currentPercent = safePercent;
   }
 
   onVisibilityChange(isVisible: boolean) {
@@ -68,6 +76,7 @@ export class ReadingSessionTracker {
   }
 
   flush(endPercent: number) {
+    const safeEnd = clampPercent(endPercent);
     const now = Date.now();
     this.accumulate(now);
     const durationSeconds = Math.floor(this.activeMs / 1000);
@@ -79,15 +88,15 @@ export class ReadingSessionTracker {
         startedAt: this.sessionStartedAt,
         endedAt: now,
         durationSeconds,
-        startPercent: this.startPercent,
-        endPercent,
+        startPercent: clampPercent(this.startPercent),
+        endPercent: safeEnd,
       });
     }
     this.activeMs = 0;
     this.sessionStartedAt = null;
     this.lastTickAt = null;
     this.lastActivityAt = null;
-    this.startPercent = endPercent;
-    this.currentPercent = endPercent;
+    this.startPercent = safeEnd;
+    this.currentPercent = safeEnd;
   }
 }
