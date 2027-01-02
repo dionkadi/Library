@@ -243,7 +243,13 @@ impl JobRunner {
                 tracing::warn!(file_id = %id, size_bytes, "skipping backup for negative size");
                 continue;
             };
-            let local_path = local.object_path(&storage_key)?;
+            let local_path = match local.object_path(&storage_key) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, storage_key = %storage_key, error = %e, "invalid local book path during backup");
+                    continue;
+                }
+            };
             if !tokio::fs::try_exists(&local_path).await.unwrap_or(false) {
                 tracing::warn!(
                     file_id = %id,
@@ -252,12 +258,28 @@ impl JobRunner {
                 );
                 continue;
             }
-            let remote = remote_book_path(&storage_key)?;
-            archive.upload_file(&local_path, &remote).await?;
-            match archive.stat_file(&remote).await? {
+            let remote = match remote_book_path(&storage_key) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, storage_key = %storage_key, error = %e, "invalid remote book path during backup");
+                    continue;
+                }
+            };
+            if let Err(e) = archive.upload_file(&local_path, &remote).await {
+                tracing::warn!(file_id = %id, remote = %remote, error = %e, "book backup upload failed; continuing");
+                continue;
+            }
+            let stat = match archive.stat_file(&remote).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, remote = %remote, error = %e, "book backup stat failed; keeping backed_up_at NULL");
+                    continue;
+                }
+            };
+            match stat {
                 Some(remote_size) if remote_size == expected_size => {
                     let now = now_ms();
-                    sqlx::query(
+                    if let Err(e) = sqlx::query(
                         "UPDATE book_files
                          SET backed_up_at = ?1, updated_at = ?1
                          WHERE id = ?2 AND storage_tier = 'local'",
@@ -265,7 +287,11 @@ impl JobRunner {
                     .bind(now)
                     .bind(&id)
                     .execute(&self.pools.write)
-                    .await?;
+                    .await
+                    {
+                        tracing::warn!(file_id = %id, error = %e, "failed to record backed_up_at; continuing");
+                        continue;
+                    }
                     books_backed_up += 1;
                 }
                 actual => {
@@ -289,19 +315,44 @@ impl JobRunner {
         .await?;
 
         for (id, cover_key) in covers {
-            let local_path = local.object_path(&cover_key)?;
+            let local_path = match local.object_path(&cover_key) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, cover_key = %cover_key, error = %e, "invalid local cover path during backup");
+                    continue;
+                }
+            };
             let meta = match tokio::fs::metadata(&local_path).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(AppError::Internal(format!("stat cover file: {e}"))),
+                Err(e) => {
+                    tracing::warn!(file_id = %id, path = %local_path.display(), error = %e, "stat cover file failed; continuing");
+                    continue;
+                }
             };
             let expected_size = meta.len();
-            let remote = remote_book_path(&cover_key)?;
-            archive.upload_file(&local_path, &remote).await?;
-            match archive.stat_file(&remote).await? {
+            let remote = match remote_book_path(&cover_key) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, cover_key = %cover_key, error = %e, "invalid remote cover path during backup");
+                    continue;
+                }
+            };
+            if let Err(e) = archive.upload_file(&local_path, &remote).await {
+                tracing::warn!(file_id = %id, remote = %remote, error = %e, "cover backup upload failed; continuing");
+                continue;
+            }
+            let stat = match archive.stat_file(&remote).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(file_id = %id, remote = %remote, error = %e, "cover backup stat failed; keeping cover_backed_up_at NULL");
+                    continue;
+                }
+            };
+            match stat {
                 Some(remote_size) if remote_size == expected_size => {
                     let now = now_ms();
-                    sqlx::query(
+                    if let Err(e) = sqlx::query(
                         "UPDATE book_files
                          SET cover_backed_up_at = ?1, updated_at = ?1
                          WHERE id = ?2",
@@ -309,7 +360,11 @@ impl JobRunner {
                     .bind(now)
                     .bind(&id)
                     .execute(&self.pools.write)
-                    .await?;
+                    .await
+                    {
+                        tracing::warn!(file_id = %id, error = %e, "failed to record cover_backed_up_at; continuing");
+                        continue;
+                    }
                     covers_backed_up += 1;
                 }
                 actual => {
@@ -531,7 +586,7 @@ impl JobRunner {
             if let Err(db_err) = sqlx::query(
                 "UPDATE book_files
                  SET storage_tier = 'cold', restore_error = ?1, updated_at = ?2
-                 WHERE id = ?3",
+                 WHERE id = ?3 AND storage_tier IN ('cold', 'restoring')",
             )
             .bind(&err_msg)
             .bind(err_now)
@@ -837,11 +892,6 @@ impl JobRunner {
         let trash_date = format_utc_date(OffsetDateTime::now_utc());
         let mut cleaned = 0;
         for (id, storage_key, cover_key) in targets {
-            let _ = self.storage.delete(&storage_key).await;
-            if let Some(ref ck) = cover_key {
-                let _ = self.storage.delete(ck).await;
-            }
-
             if let Some(ref archive) = self.archive {
                 let src = remote_book_path(&storage_key)?;
                 let dst = remote_trash_path(&trash_date, &storage_key)?;
@@ -850,7 +900,7 @@ impl JobRunner {
                         file_id = %id,
                         remote = %src,
                         error = %e,
-                        "failed to move orphan book to remote trash; retaining db row for retry"
+                        "failed to move orphan book to remote trash; retaining local files and db row for retry"
                     );
                     continue;
                 }
@@ -862,11 +912,16 @@ impl JobRunner {
                             file_id = %id,
                             remote = %c_src,
                             error = %e,
-                            "failed to move orphan cover to remote trash; retaining db row for retry"
+                            "failed to move orphan cover to remote trash; retaining local files and db row for retry"
                         );
                         continue;
                     }
                 }
+            }
+
+            let _ = self.storage.delete(&storage_key).await;
+            if let Some(ref ck) = cover_key {
+                let _ = self.storage.delete(ck).await;
             }
 
             sqlx::query("DELETE FROM book_files WHERE id = ?1")

@@ -20,6 +20,8 @@ use zip::write::SimpleFileOptions;
 struct MockArchiveState {
     files: HashMap<String, Vec<u8>>,
     stat_overrides: HashMap<String, Option<u64>>,
+    fail_uploads: Vec<String>,
+    fail_trash_src: Vec<String>,
     pruned_dirs: Vec<(String, u64)>,
     moved_to_trash: Vec<(String, String)>,
 }
@@ -75,6 +77,22 @@ impl MockArchive {
             .insert(remote_path.to_string(), value);
     }
 
+    fn fail_upload_for(&self, remote_path: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_uploads
+            .push(remote_path.to_string());
+    }
+
+    fn fail_trash_for(&self, src_remote_path: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_trash_src
+            .push(src_remote_path.to_string());
+    }
+
     fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
         self.state
             .lock()
@@ -98,6 +116,16 @@ impl MockArchive {
 #[async_trait]
 impl ArchiveBackend for MockArchive {
     async fn upload_file(&self, local_path: &Path, remote_path: &str) -> Result<(), AppError> {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .fail_uploads
+            .iter()
+            .any(|p| p == remote_path)
+        {
+            return Err(AppError::Internal(format!("mock upload failure: {remote_path}")));
+        }
         let bytes = tokio::fs::read(local_path)
             .await
             .map_err(|e| AppError::Internal(format!("mock read upload: {e}")))?;
@@ -138,6 +166,11 @@ impl ArchiveBackend for MockArchive {
         trash_remote_path: &str,
     ) -> Result<(), AppError> {
         let mut state = self.state.lock().unwrap();
+        if state.fail_trash_src.iter().any(|p| p == src_remote_path) {
+            return Err(AppError::Internal(format!(
+                "mock move_to_trash failure: {src_remote_path}"
+            )));
+        }
         if let Some(data) = state.files.remove(src_remote_path) {
             state.files.insert(trash_remote_path.to_string(), data);
             state
@@ -936,4 +969,231 @@ async fn trigger_maintenance_async_rejects_concurrent_run_with_conflict() {
     assert!(!snap.running);
     assert!(snap.last_report.is_some());
     assert!(snap.last_error.is_none());
+}
+
+#[tokio::test]
+async fn orphan_gc_retains_local_files_and_db_row_when_move_to_trash_fails() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = MockArchive::new();
+    let (local, jobs) = setup_runner(pools.clone(), dir.path(), archive.clone());
+
+    let now = now_ms();
+    let old = now - 31 * 86_400_000;
+    let orphan_key = "books/ee/trash-fail.epub";
+    let orphan_cover = "covers/trash-fail/thumb.webp";
+
+    local
+        .put_bytes(orphan_key, b"keep-local-book".to_vec(), "application/epub+zip")
+        .await
+        .unwrap();
+    local
+        .put_bytes(orphan_cover, b"keep-local-cover".to_vec(), "image/webp")
+        .await
+        .unwrap();
+    archive.put(
+        &remote_book_path(orphan_key).unwrap(),
+        b"keep-local-book".to_vec(),
+    );
+    archive.put(
+        &remote_book_path(orphan_cover).unwrap(),
+        b"keep-local-cover".to_vec(),
+    );
+    archive.fail_trash_for(&remote_book_path(orphan_key).unwrap());
+
+    let (orphan_id, _) = seed_book_file(
+        &pools,
+        None,
+        "Trash Fail",
+        orphan_key,
+        Some(orphan_cover),
+        15,
+        "ready",
+        "cold",
+        Some(old),
+        Some(old),
+        old,
+        old,
+    )
+    .await;
+
+    let cleaned = jobs.run_gc(24 * 3600 * 1000, 30 * 86_400_000).await.unwrap();
+    assert_eq!(cleaned, 0);
+
+    let still_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM book_files WHERE id = ?1")
+            .bind(&orphan_id)
+            .fetch_optional(&pools.read)
+            .await
+            .unwrap();
+    assert!(still_exists.is_some());
+    assert!(local.object_path(orphan_key).unwrap().exists());
+    assert!(local.object_path(orphan_cover).unwrap().exists());
+    assert!(archive.contains(&remote_book_path(orphan_key).unwrap()));
+    assert!(archive.contains(&remote_book_path(orphan_cover).unwrap()));
+}
+
+#[tokio::test]
+async fn maintenance_isolates_single_book_backup_failure() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = MockArchive::new();
+    let (local, jobs) = setup_runner(pools.clone(), dir.path(), archive.clone());
+
+    let user_id = seed_user(&pools, "frank").await;
+    let now = now_ms();
+    let old = now - 15 * 86_400_000;
+
+    // Book A fails upload, cover A fails upload
+    let fail_key = "books/fa/fail-upload.epub";
+    let fail_cover = "covers/fail-upload/thumb.webp";
+    local
+        .put_bytes(fail_key, b"fail-book".to_vec(), "application/epub+zip")
+        .await
+        .unwrap();
+    local
+        .put_bytes(fail_cover, b"fail-cover".to_vec(), "image/webp")
+        .await
+        .unwrap();
+    archive.fail_upload_for(&remote_book_path(fail_key).unwrap());
+    archive.fail_upload_for(&remote_book_path(fail_cover).unwrap());
+    let (fail_id, _) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "Fail Book",
+        fail_key,
+        Some(fail_cover),
+        9,
+        "ready",
+        "local",
+        None,
+        None,
+        now,
+        now,
+    )
+    .await;
+
+    // Book B and cover B succeed
+    let ok_key = "books/fb/ok-upload.epub";
+    let ok_cover = "covers/ok-upload/thumb.webp";
+    local
+        .put_bytes(ok_key, b"ok-book".to_vec(), "application/epub+zip")
+        .await
+        .unwrap();
+    local
+        .put_bytes(ok_cover, b"ok-cover".to_vec(), "image/webp")
+        .await
+        .unwrap();
+    let (ok_id, _) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "OK Book",
+        ok_key,
+        Some(ok_cover),
+        7,
+        "ready",
+        "local",
+        None,
+        None,
+        now,
+        now,
+    )
+    .await;
+
+    // Book C is already backed up and idle -> should still be evicted
+    let evict_key = "books/fc/evict-me.epub";
+    local
+        .put_bytes(evict_key, b"evict-book".to_vec(), "application/epub+zip")
+        .await
+        .unwrap();
+    archive.put(&remote_book_path(evict_key).unwrap(), b"evict-book".to_vec());
+    let (evict_id, _) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "Evict Book",
+        evict_key,
+        None,
+        10,
+        "ready",
+        "local",
+        Some(old),
+        None,
+        old,
+        old,
+    )
+    .await;
+
+    let report = jobs.run_maintenance().await.unwrap();
+    assert_eq!(report.books_backed_up, 1);
+    assert_eq!(report.covers_backed_up, 1);
+    assert!(report.db_snapshot_uploaded);
+    assert_eq!(report.books_evicted, 1);
+
+    let (fail_backed, fail_cover_backed, fail_tier): (Option<i64>, Option<i64>, String) =
+        sqlx::query_as(
+            "SELECT backed_up_at, cover_backed_up_at, storage_tier FROM book_files WHERE id = ?1",
+        )
+        .bind(&fail_id)
+        .fetch_one(&pools.read)
+        .await
+        .unwrap();
+    assert!(fail_backed.is_none());
+    assert!(fail_cover_backed.is_none());
+    assert_eq!(fail_tier, "local");
+    assert!(local.object_path(fail_key).unwrap().exists());
+
+    let (ok_backed, ok_cover_backed): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT backed_up_at, cover_backed_up_at FROM book_files WHERE id = ?1",
+    )
+    .bind(&ok_id)
+    .fetch_one(&pools.read)
+    .await
+    .unwrap();
+    assert!(ok_backed.is_some());
+    assert!(ok_cover_backed.is_some());
+
+    let evict_tier: String = sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+        .bind(&evict_id)
+        .fetch_one(&pools.read)
+        .await
+        .unwrap();
+    assert_eq!(evict_tier, "cold");
+    assert!(!local.object_path(evict_key).unwrap().exists());
+}
+
+#[tokio::test]
+async fn restore_failure_does_not_clobber_local_tier() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = MockArchive::new();
+    archive.fail_download.store(true, Ordering::SeqCst);
+    let (_local, jobs) = setup_runner(pools.clone(), dir.path(), archive);
+
+    let now = now_ms();
+    let (file_id, _) = seed_book_file(
+        &pools,
+        None,
+        "Already Local",
+        "books/fd/already-local.epub",
+        None,
+        12,
+        "ready",
+        "local",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+
+    assert!(jobs.restore_book_file(&file_id).await.is_err());
+
+    let (tier, restore_err): (String, Option<String>) =
+        sqlx::query_as("SELECT storage_tier, restore_error FROM book_files WHERE id = ?1")
+            .bind(&file_id)
+            .fetch_one(&pools.read)
+            .await
+            .unwrap();
+    assert_eq!(tier, "local");
+    assert!(restore_err.is_none());
 }
