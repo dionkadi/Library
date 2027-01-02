@@ -57,6 +57,259 @@ describe('executeUploadWorkflow', () => {
     expect(putFn).toHaveBeenCalledWith('https://r2.test/cover', coverBlob);
     expect(completeFn).toHaveBeenCalledWith('f2', 'paper.pdf');
   });
+
+  it('uploads chunks sequentially with cumulative progress when upload_mode is chunked', async () => {
+    const fileBytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const file = new File([fileBytes], 'big.pdf', { type: 'application/pdf' });
+    const calls: Array<{ url: string; size: number }> = [];
+    const progressLog: Array<[number, number]> = [];
+
+    const initFn = vi.fn().mockResolvedValue({
+      deduplicated: false,
+      file_id: 'f-chunk',
+      upload_mode: 'chunked',
+      chunk_size_bytes: 4,
+      total_chunks: 3,
+      book_upload: { url: '/api/storage/direct/tok123' },
+    });
+    const putFn = vi.fn(
+      async (url: string, blob: Blob, opts?: { onProgress?: (l: number, t: number) => void }) => {
+        calls.push({ url, size: blob.size });
+        opts?.onProgress?.(blob.size, blob.size);
+      },
+    );
+    const completeFn = vi.fn().mockResolvedValue({ book_id: 'b-chunk' });
+
+    const res = await executeUploadWorkflow(
+      file,
+      {
+        hashFile: async () => 'c'.repeat(64),
+        renderPdfCover: async () => null,
+        uploadInit: initFn,
+        putToUrl: putFn,
+        uploadComplete: completeFn,
+      },
+      {
+        onProgress: (l, t) => progressLog.push([l, t]),
+      },
+    );
+
+    expect(res).toEqual({ bookId: 'b-chunk', deduplicated: false });
+    expect(calls).toEqual([
+      { url: '/api/storage/direct/tok123?chunk_index=0&total_chunks=3', size: 4 },
+      { url: '/api/storage/direct/tok123?chunk_index=1&total_chunks=3', size: 4 },
+      { url: '/api/storage/direct/tok123?chunk_index=2&total_chunks=3', size: 2 },
+    ]);
+    expect(progressLog).toEqual([
+      [4, 10],
+      [8, 10],
+      [10, 10],
+    ]);
+  });
+
+  it('appends chunk query params with & when upload URL already has a query string', async () => {
+    const file = new File([new Uint8Array(6)], 'q.epub', { type: 'application/epub+zip' });
+    const urls: string[] = [];
+
+    await executeUploadWorkflow(file, {
+      hashFile: async () => 'e'.repeat(64),
+      renderPdfCover: async () => null,
+      uploadInit: vi.fn().mockResolvedValue({
+        deduplicated: false,
+        file_id: 'f-q',
+        upload_mode: 'chunked',
+        chunk_size_bytes: 4,
+        total_chunks: 2,
+        book_upload: { url: '/api/storage/direct/tok?v=1' },
+      }),
+      putToUrl: vi.fn(async (url: string) => {
+        urls.push(url);
+      }),
+      uploadComplete: vi.fn().mockResolvedValue({ book_id: 'b-q' }),
+    });
+
+    expect(urls).toEqual([
+      '/api/storage/direct/tok?v=1&chunk_index=0&total_chunks=2',
+      '/api/storage/direct/tok?v=1&chunk_index=1&total_chunks=2',
+    ]);
+  });
+
+  it('retries transient chunk upload errors up to 2 times', async () => {
+    const file = new File([new Uint8Array(10)], 'retry.epub', { type: 'application/epub+zip' });
+    let chunk1Attempts = 0;
+    const putFn = vi.fn(async (url: string) => {
+      if (url.includes('chunk_index=1')) {
+        chunk1Attempts += 1;
+        if (chunk1Attempts < 3) throw new Error('上传失败：网络错误');
+      }
+    });
+
+    await executeUploadWorkflow(
+      file,
+      {
+        hashFile: async () => 'd'.repeat(64),
+        renderPdfCover: async () => null,
+        uploadInit: vi.fn().mockResolvedValue({
+          deduplicated: false,
+          file_id: 'f-retry',
+          upload_mode: 'chunked',
+          chunk_size_bytes: 4,
+          total_chunks: 3,
+          book_upload: { url: '/api/storage/direct/tok' },
+        }),
+        putToUrl: putFn,
+        uploadComplete: vi.fn().mockResolvedValue({ book_id: 'b-retry' }),
+      },
+      { chunkRetryDelayMs: 0 },
+    );
+
+    expect(chunk1Attempts).toBe(3);
+  });
+
+  it('does not retry 4xx client errors during chunked upload', async () => {
+    const file = new File([new Uint8Array(8)], 'client-err.epub', { type: 'application/epub+zip' });
+    let chunk0Attempts = 0;
+    let chunk1Attempts = 0;
+    const putFn = vi.fn(async (url: string) => {
+      if (url.includes('chunk_index=0')) {
+        chunk0Attempts += 1;
+        return;
+      }
+      chunk1Attempts += 1;
+      const err = new Error('上传失败 (413)') as Error & { status?: number };
+      err.status = 413;
+      throw err;
+    });
+
+    await expect(
+      executeUploadWorkflow(
+        file,
+        {
+          hashFile: async () => 'f'.repeat(64),
+          renderPdfCover: async () => null,
+          uploadInit: vi.fn().mockResolvedValue({
+            deduplicated: false,
+            file_id: 'f-413',
+            upload_mode: 'chunked',
+            chunk_size_bytes: 4,
+            total_chunks: 2,
+            book_upload: { url: '/api/storage/direct/tok' },
+          }),
+          putToUrl: putFn,
+          uploadComplete: vi.fn(),
+        },
+        { chunkRetryDelayMs: 0 },
+      ),
+    ).rejects.toThrow('上传失败 (413)');
+
+    expect(chunk0Attempts).toBe(1);
+    expect(chunk1Attempts).toBe(1);
+  });
+
+  it('retries 5xx server errors up to 2 times and fails after exhausting retries', async () => {
+    const file = new File([new Uint8Array(8)], 'server-err.epub', { type: 'application/epub+zip' });
+    let chunk0Attempts = 0;
+    const putFn = vi.fn(async () => {
+      chunk0Attempts += 1;
+      const err = new Error('上传失败 (503)') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    });
+
+    await expect(
+      executeUploadWorkflow(
+        file,
+        {
+          hashFile: async () => '0'.repeat(64),
+          renderPdfCover: async () => null,
+          uploadInit: vi.fn().mockResolvedValue({
+            deduplicated: false,
+            file_id: 'f-503',
+            upload_mode: 'chunked',
+            chunk_size_bytes: 4,
+            total_chunks: 2,
+            book_upload: { url: '/api/storage/direct/tok' },
+          }),
+          putToUrl: putFn,
+          uploadComplete: vi.fn(),
+        },
+        { chunkRetryDelayMs: 0 },
+      ),
+    ).rejects.toThrow('上传失败 (503)');
+
+    expect(chunk0Attempts).toBe(3);
+  });
+
+  it('stops chunked upload immediately when AbortSignal fires', async () => {
+    const file = new File([new Uint8Array(12)], 'abort.epub', { type: 'application/epub+zip' });
+    const controller = new AbortController();
+    const urls: string[] = [];
+
+    const putFn = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (url.includes('chunk_index=0')) {
+        controller.abort();
+      }
+    });
+
+    await expect(
+      executeUploadWorkflow(
+        file,
+        {
+          hashFile: async () => '1'.repeat(64),
+          renderPdfCover: async () => null,
+          uploadInit: vi.fn().mockResolvedValue({
+            deduplicated: false,
+            file_id: 'f-abort',
+            upload_mode: 'chunked',
+            chunk_size_bytes: 4,
+            total_chunks: 3,
+            book_upload: { url: '/api/storage/direct/tok' },
+          }),
+          putToUrl: putFn,
+          uploadComplete: vi.fn(),
+        },
+        { signal: controller.signal, chunkRetryDelayMs: 0 },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(urls).toEqual(['/api/storage/direct/tok?chunk_index=0&total_chunks=3']);
+  });
+
+  it('cancels retry backoff immediately when AbortSignal fires during wait', async () => {
+    const file = new File([new Uint8Array(8)], 'abort-backoff.epub', { type: 'application/epub+zip' });
+    const controller = new AbortController();
+    let attempts = 0;
+
+    const putFn = vi.fn(async () => {
+      attempts += 1;
+      setTimeout(() => controller.abort(), 10);
+      throw new Error('上传失败：网络错误');
+    });
+
+    await expect(
+      executeUploadWorkflow(
+        file,
+        {
+          hashFile: async () => '2'.repeat(64),
+          renderPdfCover: async () => null,
+          uploadInit: vi.fn().mockResolvedValue({
+            deduplicated: false,
+            file_id: 'f-abort-wait',
+            upload_mode: 'chunked',
+            chunk_size_bytes: 4,
+            total_chunks: 2,
+            book_upload: { url: '/api/storage/direct/tok' },
+          }),
+          putToUrl: putFn,
+          uploadComplete: vi.fn(),
+        },
+        { signal: controller.signal, chunkRetryDelayMs: 5000 },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(attempts).toBe(1);
+  });
 });
 
 interface FakeXhr {
@@ -151,7 +404,7 @@ describe('putBlobWithProgress', () => {
     await expect(promise).rejects.toThrow('上传超时，请检查网络连接后重试');
   });
 
-  it('rejects on non-2xx XHR responses', async () => {
+  it('rejects on non-2xx XHR responses with status attached', async () => {
     const xhr = makeFakeXhr();
     const promise = putBlobWithProgress('https://r2.test/put', new Blob(['x']), {
       xhrFactory: () => xhr as unknown as UploadXhr,
@@ -159,7 +412,10 @@ describe('putBlobWithProgress', () => {
 
     xhr.status = 403;
     xhr.onload?.();
-    await expect(promise).rejects.toThrow('上传失败 (403)');
+    await expect(promise).rejects.toMatchObject({
+      message: '上传失败 (403)',
+      status: 403,
+    });
   });
 });
 
