@@ -319,6 +319,7 @@ export class EpubReaderAdapter implements ReaderEngine {
   private swipeCb: ((ev: ReaderSwipeEvent) => void) | null = null;
   private wheelTurnCb: ((dir: 1 | -1) => void) | null = null;
   private lastWheelTurnAt = 0;
+  private rendererTouchCleanup: (() => void) | null = null;
 
   constructor(private readonly mountTo: HTMLElement) {}
 
@@ -366,6 +367,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       if (this.settings) {
         this.applySettings(this.settings);
       }
+      this.ensureRendererTouchGuard();
       window.setTimeout(() => {
         this.applyAnnotationsToIndex(detail.index);
       }, 0);
@@ -951,10 +953,18 @@ export class EpubReaderAdapter implements ReaderEngine {
       this.keyDownCb?.(e);
     };
 
-    // Smooth finger-coupled horizontal swipe inside EPUB iframe (capture phase so
-    // foliate-paginator's un-animated drag does not fight our paper-peel curl in flip mode)
+    // Smooth finger-coupled horizontal swipe inside EPUB iframe.
+    // Runs in capture phase and stops propagation to foliate-paginator's native
+    // touch-scroll listeners whenever we are not in 'slide' or 'scrolled' mode,
+    // guaranteeing the underlying page stays 100% stationary during paper-curl drags.
+    const shouldLockPaginatorTouch = () =>
+      this.settings?.flow !== 'scrolled' && (this.settings?.pageAnimation ?? 'flip') !== 'slide';
+
     const handleTouchStart = (e: TouchEvent) => {
       this.userInteractionCb?.();
+      if (shouldLockPaginatorTouch()) {
+        e.stopImmediatePropagation();
+      }
       if (this.settings?.flow === 'scrolled' || !this.swipeCb) return;
       if (e.touches.length !== 1) {
         touchState = null;
@@ -993,6 +1003,10 @@ export class EpubReaderAdapter implements ReaderEngine {
     };
 
     const handleTouchMove = (e: TouchEvent) => {
+      const lockPaginator = shouldLockPaginatorTouch();
+      if (lockPaginator) {
+        e.stopImmediatePropagation();
+      }
       if (!touchState || !this.swipeCb || this.settings?.flow === 'scrolled') return;
       if (e.touches.length !== 1 || (window.visualViewport?.scale ?? 1) > 1.05) {
         if (touchState.locked) {
@@ -1014,7 +1028,7 @@ export class EpubReaderAdapter implements ReaderEngine {
       touchState.lastT = now;
 
       if (!touchState.locked) {
-        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.2) {
           touchState.locked = true;
         } else if (Math.abs(dy) > 14) {
           touchState = null;
@@ -1024,7 +1038,6 @@ export class EpubReaderAdapter implements ReaderEngine {
 
       if (touchState.locked) {
         e.preventDefault();
-        e.stopImmediatePropagation();
         this.swipeCb({
           phase: 'move',
           dx,
@@ -1035,13 +1048,21 @@ export class EpubReaderAdapter implements ReaderEngine {
     };
 
     const handleTouchEnd = (e: TouchEvent) => {
+      const lockPaginator = shouldLockPaginatorTouch();
+      if (lockPaginator) {
+        e.stopImmediatePropagation();
+      }
       const state = touchState;
       touchState = null;
-      if (!state || !state.locked || !this.swipeCb) return;
+      if (!state || !state.locked || !this.swipeCb) {
+        // Because capture stopImmediatePropagation prevents the bubble touchend
+        // selection listener from firing, preserve touch text selection explicitly.
+        if (lockPaginator) handleSelection();
+        return;
+      }
       const anim = this.settings?.pageAnimation ?? 'flip';
       if (anim === 'slide') return;
 
-      e.stopImmediatePropagation();
       suppressClickUntil = Date.now() + 350;
 
       const t = e.changedTouches[0];
@@ -1060,7 +1081,10 @@ export class EpubReaderAdapter implements ReaderEngine {
       });
     };
 
-    const handleTouchCancel = () => {
+    const handleTouchCancel = (e: TouchEvent) => {
+      if (shouldLockPaginatorTouch()) {
+        e.stopImmediatePropagation();
+      }
       if (touchState?.locked) {
         this.swipeCb?.({ phase: 'cancel', dx: 0, vx: 0, viewportWidth: window.innerWidth || 390 });
       }
@@ -1223,30 +1247,156 @@ export class EpubReaderAdapter implements ReaderEngine {
     const widthPx =
       colSetting === 1
         ? settings.pageWidth === 'narrow'
-          ? '580px'
+          ? '560px'
           : settings.pageWidth === 'wide'
-            ? '820px'
-            : '700px'
+            ? '780px'
+            : '660px'
         : settings.pageWidth === 'narrow'
-          ? '520px'
+          ? '500px'
           : settings.pageWidth === 'wide'
-            ? '720px'
-            : '620px';
+            ? '680px'
+            : '580px';
 
     setAttrIfChanged('flow', settings.flow);
     setAttrIfChanged('max-column-count', maxCols);
     setAttrIfChanged('max-inline-size', widthPx);
     setAttrIfChanged('max-block-size', '920px');
-    setAttrIfChanged('gap', isNarrowMobile ? '4%' : colSetting === 1 ? '6%' : '8%');
-    // Compact vertical margin on mobile (36px) reclaims ~40px of prose height once chrome hides
+    // Golden book page gutters: 12% gap on 390px phone yields ~23px breathing margins
+    // (Apple Books / WeRead proportion); 9% on 2-page spread keeps text clear of spine.
+    setAttrIfChanged('gap', isNarrowMobile ? '12%' : colSetting === 1 ? '10%' : '9%');
+    // Generous vertical book margins with clean ~18px clearance from running folio
     setAttrIfChanged(
       'margin',
-      settings.flow === 'scrolled' ? '72px' : isNarrowMobile ? '36px' : '68px',
+      settings.flow === 'scrolled' ? '72px' : isNarrowMobile ? '46px' : '66px',
     );
+
+    this.ensureRendererTouchGuard();
 
     // Setting `--theme-bg-color` on `:root` tells foliate-paginator's `#replaceBackground`
     // to paint the full-bleed viewport gutter in `theme.bg`, eliminating white sidebars.
     renderer.setStyles?.(buildEpubStylesCss(settings));
+  }
+
+  /**
+   * Intercept foliate-paginator's own host-level touch handlers (for touches starting
+   * in the page margins outside the chapter iframe) so non-slide modes never shift
+   * `#container.scrollLeft` horizontally during a swipe gesture.
+   */
+  private ensureRendererTouchGuard() {
+    if (this.rendererTouchCleanup) return;
+    const renderer = this.view?.renderer as HTMLElement | undefined;
+    if (!renderer || typeof renderer.addEventListener !== 'function') return;
+
+    let hostTouch: {
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastT: number;
+      vx: number;
+      locked: boolean;
+    } | null = null;
+
+    const shouldLock = () =>
+      this.settings?.flow !== 'scrolled' && (this.settings?.pageAnimation ?? 'flip') !== 'slide';
+
+    const onStart = (e: TouchEvent) => {
+      this.userInteractionCb?.();
+      if (!shouldLock()) return;
+      e.stopImmediatePropagation();
+      if (!this.swipeCb || e.touches.length !== 1 || (window.visualViewport?.scale ?? 1) > 1.05) {
+        hostTouch = null;
+        return;
+      }
+      const t = e.touches[0];
+      const vw = window.innerWidth || 390;
+      if (vw < 768 && (t.clientX < 16 || t.clientX > vw - 16)) {
+        hostTouch = null;
+        return;
+      }
+      hostTouch = {
+        startX: t.screenX,
+        startY: t.screenY,
+        lastX: t.screenX,
+        lastT: e.timeStamp || Date.now(),
+        vx: 0,
+        locked: false,
+      };
+    };
+
+    const onMove = (e: TouchEvent) => {
+      if (!shouldLock()) return;
+      e.stopImmediatePropagation();
+      if (!hostTouch || !this.swipeCb) return;
+      if (e.touches.length !== 1 || (window.visualViewport?.scale ?? 1) > 1.05) {
+        if (hostTouch.locked) {
+          this.swipeCb({ phase: 'cancel', dx: 0, vx: 0, viewportWidth: window.innerWidth || 390 });
+        }
+        hostTouch = null;
+        return;
+      }
+      const t = e.touches[0];
+      const dx = t.screenX - hostTouch.startX;
+      const dy = t.screenY - hostTouch.startY;
+      const now = e.timeStamp || Date.now();
+      const dt = Math.max(1, now - hostTouch.lastT);
+      hostTouch.vx = (t.screenX - hostTouch.lastX) / dt;
+      hostTouch.lastX = t.screenX;
+      hostTouch.lastT = now;
+
+      if (!hostTouch.locked) {
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          hostTouch.locked = true;
+        } else if (Math.abs(dy) > 14) {
+          hostTouch = null;
+          return;
+        }
+      }
+      if (hostTouch.locked) {
+        e.preventDefault();
+        this.swipeCb({
+          phase: 'move',
+          dx,
+          vx: hostTouch.vx,
+          viewportWidth: window.innerWidth || 390,
+        });
+      }
+    };
+
+    const onEnd = (e: TouchEvent) => {
+      if (!shouldLock()) return;
+      e.stopImmediatePropagation();
+      const state = hostTouch;
+      hostTouch = null;
+      if (!state || !state.locked || !this.swipeCb) return;
+      const t = e.changedTouches[0];
+      const dx = (t?.screenX ?? state.lastX) - state.startX;
+      const vw = window.innerWidth || 390;
+      const commitByDist = Math.abs(dx) > vw * 0.18;
+      const commitByVel = Math.abs(state.vx) > 0.32 && Math.abs(dx) > 24;
+      const commitDir: 1 | -1 | 0 = commitByDist || commitByVel ? (dx < 0 ? 1 : -1) : 0;
+      this.swipeCb({ phase: 'end', dx, vx: state.vx, viewportWidth: vw, commitDir });
+    };
+
+    const onCancel = (e: TouchEvent) => {
+      if (!shouldLock()) return;
+      e.stopImmediatePropagation();
+      if (hostTouch?.locked) {
+        this.swipeCb?.({ phase: 'cancel', dx: 0, vx: 0, viewportWidth: window.innerWidth || 390 });
+      }
+      hostTouch = null;
+    };
+
+    renderer.addEventListener('touchstart', onStart, { capture: true, passive: true });
+    renderer.addEventListener('touchmove', onMove, { capture: true, passive: false });
+    renderer.addEventListener('touchend', onEnd, { capture: true });
+    renderer.addEventListener('touchcancel', onCancel, { capture: true });
+
+    this.rendererTouchCleanup = () => {
+      renderer.removeEventListener('touchstart', onStart, true);
+      renderer.removeEventListener('touchmove', onMove, true);
+      renderer.removeEventListener('touchend', onEnd, true);
+      renderer.removeEventListener('touchcancel', onCancel, true);
+    };
   }
 
   capturePageSnapshot(): PageSnapshot | null {
@@ -1550,6 +1700,8 @@ export class EpubReaderAdapter implements ReaderEngine {
     this.cancelPendingTaps();
     this.annotationIdByKey.clear();
     this.annotationElements.clear();
+    this.rendererTouchCleanup?.();
+    this.rendererTouchCleanup = null;
     for (const cleanup of this.attachedDocs.values()) cleanup();
     this.attachedDocs.clear();
     this.currentDocs.clear();

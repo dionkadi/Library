@@ -101,7 +101,7 @@ export const ReaderHeader = memo(function ReaderHeader({
     <header
       data-testid="reader-header"
       data-visible={chromeVisible ? 'true' : 'false'}
-      className="reader-chrome fixed inset-x-0 top-0 z-30 grid min-h-12 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 backdrop-blur-md sm:gap-3 sm:px-5"
+      className="reader-chrome fixed inset-x-0 top-0 z-30 grid min-h-13 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2 backdrop-blur-xl sm:min-h-12 sm:gap-3 sm:px-5"
       style={{
         backgroundColor: theme.chromeBg,
         color: theme.text,
@@ -111,13 +111,13 @@ export const ReaderHeader = memo(function ReaderHeader({
       }}
     >
       {/* Left Navigation */}
-      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+      <div className="flex shrink-0 items-center gap-1">
         <Link
           to="/"
           aria-label="返回书架"
-          className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
+          className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
           <span className="hidden sm:inline">书架</span>
         </Link>
 
@@ -126,16 +126,16 @@ export const ReaderHeader = memo(function ReaderHeader({
           onClick={onToggleToc}
           aria-label="目录"
           title="目录 (T)"
-          className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-80 hover:opacity-100 sm:min-h-0 sm:min-w-0"
+          className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
         >
-          <List className="h-4 w-4" />
+          <List className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
           <span className="hidden sm:inline">目录</span>
         </button>
       </div>
 
       {/* Center Bounded Title & Chapter (strictly single-line truncated, never clips or overflows) */}
       <div className="relative mx-auto flex w-full min-w-0 max-w-md flex-col items-center justify-center overflow-visible py-1 text-center lg:max-w-lg">
-        <h1 className="font-editorial w-full truncate text-[13px] font-medium leading-4">
+        <h1 className="font-editorial w-full truncate text-[14px] font-medium leading-4 tracking-[0.01em] sm:text-[13.5px]">
           {bookTitle || '阅读器'}
         </h1>
         {canJumpPage ? (
@@ -217,9 +217,13 @@ export const ReaderHeader = memo(function ReaderHeader({
             aria-label={isFullscreen ? '退出全屏' : '进入全屏'}
             aria-pressed={Boolean(isFullscreen)}
             title={isFullscreen ? '退出全屏' : '沉浸全屏'}
-            className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2"
+            className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2"
           >
-            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            {isFullscreen ? (
+              <Minimize2 className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
+            ) : (
+              <Maximize2 className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
+            )}
           </button>
         )}
 
@@ -229,9 +233,9 @@ export const ReaderHeader = memo(function ReaderHeader({
           aria-label="搜索本书"
           aria-pressed={Boolean(searchOpen)}
           title="搜索本书 (/ 或 Ctrl+F)"
-          className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
+          className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
         >
-          <Search className="h-4 w-4" />
+          <Search className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
           <span className="hidden sm:inline">搜索</span>
         </button>
 
@@ -240,9 +244,9 @@ export const ReaderHeader = memo(function ReaderHeader({
           onClick={onToggleSettings}
           aria-label="排版与主题设置"
           title="排版与主题 (S)"
-          className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
+          className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
         >
-          <Type className="h-4 w-4" />
+          <Type className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
           <span className="hidden sm:inline">排版</span>
         </button>
 
@@ -251,9 +255,9 @@ export const ReaderHeader = memo(function ReaderHeader({
           onClick={onToggleNotes}
           aria-label="本书笔记"
           title="本书笔记 (N)"
-          className="pressable inline-flex min-h-[38px] min-w-[38px] items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
+          className="pressable inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium opacity-85 hover:opacity-100 sm:min-h-0 sm:min-w-0 sm:px-2.5"
         >
-          <NotebookPen className="h-4 w-4" />
+          <NotebookPen className="h-[18px] w-[18px] sm:h-4 sm:w-4" strokeWidth={1.75} />
           {bookNotesCount > 0 && (
             <span className="tabular-nums rounded-full bg-[#A64B2A] px-1.5 py-0.2 text-[10px] font-semibold text-white">
               {bookNotesCount}

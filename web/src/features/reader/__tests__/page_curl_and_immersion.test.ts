@@ -5,6 +5,8 @@ import {
   rewriteEpubSnapshotCss,
   sanitizeSnapshotHtml,
 } from '../pageSnapshotMount';
+import { buildEpubStylesCss } from '../../../engine/epubStyles';
+import { getReaderThemeStyle } from '../readerThemes';
 import type { PageSnapshot } from '../../../engine/types';
 
 describe('computeCurlGeometry (Apple Books / WeRead paper-peel optics)', () => {
@@ -88,5 +90,46 @@ describe('pageSnapshotMount', () => {
     const frame = root.querySelector<HTMLElement>('.epub-snap-frame');
     expect(frame?.style.left).toBe('-780px');
     expect(root.textContent).toContain('真实书页文字');
+  });
+});
+
+describe('editorial typography & zero-shift touch CSS', () => {
+  it('generates kai font stack, sage paper theme, inter-ideograph justify, and pan-y touch lock', () => {
+    const css = buildEpubStylesCss({
+      flow: 'paginated',
+      theme: 'sage',
+      fontSize: 18,
+      lineHeight: 1.8,
+      fontFamily: 'kai',
+      textAlign: 'justify',
+      letterSpacing: 'wide',
+      paragraphSpacing: 'relaxed',
+      pageAnimation: 'flip',
+    });
+
+    expect(css).toContain('LXGW WenKai');
+    expect(css).toContain('Kaiti SC');
+    expect(css).toContain('--theme-bg-color: #e7efe4');
+    expect(css).toContain('text-justify: inter-ideograph');
+    expect(css).toContain('letter-spacing: 0.055em');
+    expect(css).toContain('margin-bottom: 1.28em');
+    expect(css).toContain('break-after: avoid');
+    expect(css).toContain('touch-action: pan-y pinch-zoom');
+    expect(css).toContain('overscroll-behavior-x: none');
+
+    const sageTheme = getReaderThemeStyle('sage');
+    expect(sageTheme.bg).toBe('#E7EFE4');
+    expect(sageTheme.isDark).toBe(false);
+  });
+
+  it('omits horizontal touch-action lock in native slide mode so paginator drag still works', () => {
+    const slideCss = buildEpubStylesCss({
+      flow: 'paginated',
+      theme: 'light',
+      fontSize: 18,
+      lineHeight: 1.8,
+      pageAnimation: 'slide',
+    });
+    expect(slideCss).not.toContain('touch-action: pan-y pinch-zoom');
   });
 });

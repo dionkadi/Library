@@ -4,15 +4,17 @@ export type Anchor =
 
 export interface ReaderSettings {
   flow: 'paginated' | 'scrolled';
-  theme: 'light' | 'sepia' | 'dark' | 'oled';
+  theme: 'light' | 'sepia' | 'sage' | 'dark' | 'oled';
   fontSize: number;
   lineHeight: number;
-  fontFamily?: 'serif' | 'sans' | 'publisher';
+  fontFamily?: 'serif' | 'kai' | 'sans' | 'publisher';
   pageWidth?: 'narrow' | 'medium' | 'wide';
   columns?: 'auto' | 1 | 2;
   pageAnimation?: 'flip' | 'slide' | 'fade' | 'none';
   keepAwake?: boolean;
   textAlign?: 'justify' | 'left';
+  letterSpacing?: 'tight' | 'normal' | 'wide';
+  paragraphSpacing?: 'compact' | 'comfortable' | 'relaxed';
   /** Software dimming multiplier (0.4 = dimmest night veil, 1.0 = full brightness). */
   brightness?: number;
 }

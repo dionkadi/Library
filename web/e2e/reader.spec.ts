@@ -41,7 +41,13 @@ async function dispatchIframeSwipe(page: Page, fromX: number, toX: number) {
         | null;
       const doc = view?.renderer?.getContents?.()[0]?.doc;
       const win = doc?.defaultView;
-      if (!doc || !win || typeof win.Touch === 'undefined') return { supported: false, dragActive: false };
+      if (!doc || !win || typeof win.Touch === 'undefined') {
+        return { supported: false, dragActive: false, maxFrameDriftPx: 0 };
+      }
+
+      const frame = win.frameElement as HTMLElement | null;
+      const initialFrameLeft = frame?.getBoundingClientRect().left ?? 0;
+      let maxFrameDriftPx = 0;
 
       const target = doc.body;
       const makeTouch = (x: number, y: number) =>
@@ -81,6 +87,8 @@ async function dispatchIframeSwipe(page: Page, fromX: number, toX: number) {
             cancelable: true,
           }),
         );
+        const currentLeft = frame?.getBoundingClientRect().left ?? initialFrameLeft;
+        maxFrameDriftPx = Math.max(maxFrameDriftPx, Math.abs(currentLeft - initialFrameLeft));
         if (i === 3) {
           const overlay = document.querySelector('[data-testid="page-flip-overlay"]');
           dragActive = overlay?.getAttribute('data-active') === 'true';
@@ -98,7 +106,7 @@ async function dispatchIframeSwipe(page: Page, fromX: number, toX: number) {
         }),
       );
 
-      return { supported: true, dragActive };
+      return { supported: true, dragActive, maxFrameDriftPx };
     },
     { startX: fromX, endX: toX },
   );
@@ -331,17 +339,20 @@ test.describe.serial('Personal Library Reader E2E (Desktop & Mobile)', () => {
       const pctAfterRightTap = await getProgressPct(page);
       expect(pctAfterRightTap).toBeGreaterThan(pctStart);
 
-      // Horizontal touch swipe right -> left drives live drag overlay and advances strictly forward
+      // Horizontal touch swipe right -> left drives live drag overlay without shifting
+      // the underlying paginator page, then advances strictly forward
       const forwardSwipe = await dispatchIframeSwipe(page, 340, 60);
       expect(forwardSwipe.supported).toBe(true);
       expect(forwardSwipe.dragActive).toBe(true);
+      expect(forwardSwipe.maxFrameDriftPx).toBeLessThan(1);
       await page.waitForTimeout(480);
       const pctAfterSwipeNext = await getProgressPct(page);
       expect(pctAfterSwipeNext).toBeGreaterThan(pctAfterRightTap);
 
-      // Reverse touch swipe left -> right returns strictly backward
+      // Reverse touch swipe left -> right returns strictly backward with zero page drift
       const backwardSwipe = await dispatchIframeSwipe(page, 60, 340);
       expect(backwardSwipe.dragActive).toBe(true);
+      expect(backwardSwipe.maxFrameDriftPx).toBeLessThan(1);
       await page.waitForTimeout(480);
       const pctAfterSwipePrev = await getProgressPct(page);
       expect(pctAfterSwipePrev).toBeLessThan(pctAfterSwipeNext);

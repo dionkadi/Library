@@ -20,39 +20,57 @@ export interface ReaderThemeStyle {
 
 export const THEME_STYLES: Record<ReaderSettings['theme'], ReaderThemeStyle> = {
   light: {
-    label: '纯白',
-    bg: '#FFFFFF',
-    chromeBg: 'rgba(255, 255, 255, 0.92)',
-    text: '#1C1917',
-    muted: '#78716C',
-    border: 'rgba(28, 25, 23, 0.08)',
+    label: '素白',
+    bg: '#FCFAF6',
+    chromeBg: 'rgba(252, 250, 246, 0.93)',
+    text: '#201D1A',
+    muted: '#736C63',
+    border: 'rgba(32, 29, 26, 0.08)',
     panelBg: '#FFFFFF',
-    panelSurface: '#F2EDE4',
-    panelBorder: 'rgba(28, 25, 23, 0.10)',
-    panelText: '#1C1917',
-    panelMuted: '#78716C',
+    panelSurface: '#F3EFE8',
+    panelBorder: 'rgba(32, 29, 26, 0.10)',
+    panelText: '#201D1A',
+    panelMuted: '#736C63',
     pillBg: '#FFFFFF',
-    swatch: '#FFFFFF',
+    swatch: '#FCFAF6',
     spineShadow:
-      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.03) 38%, rgba(28,25,23,0.07) 50%, rgba(28,25,23,0.025) 62%, transparent 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(32,29,26,0.03) 38%, rgba(32,29,26,0.07) 50%, rgba(32,29,26,0.025) 62%, transparent 100%)',
     isDark: false,
   },
   sepia: {
     label: '纸张',
-    bg: '#F5ECD9',
-    chromeBg: 'rgba(245, 236, 217, 0.94)',
-    text: '#3B2F2F',
-    muted: '#7C6A5B',
-    border: 'rgba(59, 47, 47, 0.12)',
-    panelBg: '#FBF5E8',
-    panelSurface: '#EDE0C6',
-    panelBorder: 'rgba(59, 47, 47, 0.14)',
-    panelText: '#3B2F2F',
-    panelMuted: '#7C6A5B',
+    bg: '#F4ECD8',
+    chromeBg: 'rgba(244, 236, 216, 0.94)',
+    text: '#362B22',
+    muted: '#766454',
+    border: 'rgba(54, 43, 34, 0.12)',
+    panelBg: '#FBF5E7',
+    panelSurface: '#ECE0C6',
+    panelBorder: 'rgba(54, 43, 34, 0.14)',
+    panelText: '#362B22',
+    panelMuted: '#766454',
     pillBg: '#FFFBF2',
-    swatch: '#F5ECD9',
+    swatch: '#F4ECD8',
     spineShadow:
       'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.04) 38%, rgba(82,60,36,0.09) 50%, rgba(82,60,36,0.035) 62%, transparent 100%)',
+    isDark: false,
+  },
+  sage: {
+    label: '青瓷',
+    bg: '#E7EFE4',
+    chromeBg: 'rgba(231, 239, 228, 0.94)',
+    text: '#233027',
+    muted: '#576B5D',
+    border: 'rgba(35, 48, 39, 0.11)',
+    panelBg: '#F2F7F0',
+    panelSurface: '#DCE7D8',
+    panelBorder: 'rgba(35, 48, 39, 0.13)',
+    panelText: '#233027',
+    panelMuted: '#576B5D',
+    pillBg: '#F8FBF7',
+    swatch: '#E7EFE4',
+    spineShadow:
+      'linear-gradient(90deg, transparent 0%, rgba(35,48,39,0.035) 38%, rgba(35,48,39,0.08) 50%, rgba(35,48,39,0.03) 62%, transparent 100%)',
     isDark: false,
   },
   dark: {
@@ -77,14 +95,14 @@ export const THEME_STYLES: Record<ReaderSettings['theme'], ReaderThemeStyle> = {
     label: '纯黑',
     bg: '#000000',
     chromeBg: 'rgba(10, 10, 12, 0.94)',
-    text: '#E5E7EB',
-    muted: '#9CA3AF',
+    text: '#C9CDD4',
+    muted: '#8E95A2',
     border: 'rgba(255, 255, 255, 0.12)',
     panelBg: '#0F1115',
     panelSurface: '#171A20',
     panelBorder: 'rgba(255, 255, 255, 0.12)',
-    panelText: '#E5E7EB',
-    panelMuted: '#9CA3AF',
+    panelText: '#C9CDD4',
+    panelMuted: '#8E95A2',
     pillBg: '#222730',
     swatch: '#000000',
     spineShadow:
@@ -101,6 +119,8 @@ export function getPdfCanvasFilter(theme: ReaderSettings['theme']): string {
   switch (theme) {
     case 'sepia':
       return 'sepia(0.35)';
+    case 'sage':
+      return 'sepia(0.18) hue-rotate(62deg) saturate(0.82)';
     case 'dark':
       return 'invert(0.92) hue-rotate(180deg)';
     case 'oled':

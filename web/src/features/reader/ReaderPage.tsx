@@ -72,13 +72,15 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   flow: 'paginated',
   theme: 'light',
   fontSize: 18,
-  lineHeight: 1.75,
+  lineHeight: 1.8,
   fontFamily: 'serif',
   pageWidth: 'medium',
   columns: 'auto',
   pageAnimation: 'flip',
   keepAwake: false,
   textAlign: 'justify',
+  letterSpacing: 'normal',
+  paragraphSpacing: 'comfortable',
   brightness: 1,
 };
 
@@ -314,7 +316,7 @@ export function ReaderPage({
   // Sync browser status bar theme-color AND root html/body background with active reader theme
   // so iOS/Android safe-area bars and rubber-band edges never flash a mismatched cream strip.
   useEffect(() => {
-    const nextColor = THEME_STYLES[settings.theme].bg;
+    const nextColor = (THEME_STYLES[settings.theme] ?? THEME_STYLES.light).bg;
     const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
     const prevMetas = metas.map((meta) => meta.content);
     for (const meta of metas) {
@@ -332,6 +334,20 @@ export function ReaderPage({
       document.body.style.backgroundColor = prevBodyBg;
     };
   }, [settings.theme]);
+
+  // Re-apply responsive EPUB margins/columns when crossing mobile/desktop breakpoint
+  useEffect(() => {
+    let wasNarrow = window.innerWidth < 640;
+    const onResize = () => {
+      const isNarrow = window.innerWidth < 640;
+      if (isNarrow !== wasNarrow) {
+        wasNarrow = isNarrow;
+        engineRef.current?.applySettings(settingsRef.current);
+      }
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const updateSettings = useCallback((patch: Partial<ReaderSettings>) => {
     setHighlightEdit(null);
@@ -1256,7 +1272,16 @@ export function ReaderPage({
       {/* Full-Bleed Reading Viewport */}
       <div
         ref={viewportRef}
-        className="relative flex-1 overflow-auto"
+        className={`relative flex-1 ${
+          bookFormat === 'epub' && settings.flow === 'paginated'
+            ? 'overflow-hidden overscroll-none'
+            : 'overflow-auto'
+        }`}
+        style={
+          bookFormat === 'epub' && settings.flow === 'paginated' && (settings.pageAnimation ?? 'flip') !== 'slide'
+            ? { touchAction: 'pan-y pinch-zoom' }
+            : undefined
+        }
         onWheel={(e) => {
           if (bookFormat !== 'pdf' || e.ctrlKey || e.metaKey) return;
           const absX = Math.abs(e.deltaX);
@@ -1420,29 +1445,35 @@ export function ReaderPage({
         <>
           <div
             data-testid="reader-running-top"
-            className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 text-[10px] opacity-45 sm:px-6"
+            className="pointer-events-none fixed inset-x-0 top-0 z-20"
             style={{
               color: theme.muted,
-              paddingTop: 'max(0.45rem, env(safe-area-inset-top))',
+              paddingTop: 'max(0.6rem, env(safe-area-inset-top))',
             }}
           >
-            <span className="max-w-[75%] truncate">{chapterLabel || bookTitle}</span>
-            <span className="tabular-nums font-medium">{clockLabel}</span>
+            <div className="mx-auto flex max-w-[1160px] items-center justify-between px-6 text-[11px] tracking-[0.02em] opacity-55 sm:px-10">
+              <span className="font-editorial max-w-[75%] truncate">
+                {chapterLabel || bookTitle}
+              </span>
+              <span className="tabular-nums font-medium">{clockLabel}</span>
+            </div>
           </div>
           <div
             data-testid="reader-running-bottom"
-            className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex items-center justify-between px-5 text-[10px] opacity-50 sm:px-6"
+            className="pointer-events-none fixed inset-x-0 bottom-0 z-20"
             style={{
               color: theme.muted,
-              paddingBottom: 'max(0.45rem, env(safe-area-inset-bottom))',
+              paddingBottom: 'max(0.6rem, env(safe-area-inset-bottom))',
             }}
           >
-            <span className="max-w-[68%] truncate">{bookTitle}</span>
-            <span className="tabular-nums font-medium">
-              {bookFormat === 'pdf' && pdfPageCount > 0
-                ? `${pdfPage}/${pdfPageCount} · ${pctDisplay}%`
-                : `${pctDisplay}%`}
-            </span>
+            <div className="mx-auto flex max-w-[1160px] items-center justify-between px-6 text-[11px] tracking-[0.02em] opacity-55 sm:px-10">
+              <span className="font-editorial max-w-[68%] truncate">{bookTitle}</span>
+              <span className="tabular-nums font-medium">
+                {bookFormat === 'pdf' && pdfPageCount > 0
+                  ? `${pdfPage}/${pdfPageCount} · ${pctDisplay}%`
+                  : `${pctDisplay}%`}
+              </span>
+            </div>
           </div>
         </>
       )}
@@ -1630,7 +1661,7 @@ export function ReaderPage({
       {showFinishPrompt && (
         <div
           data-testid="reader-finish-banner"
-          className="toast-pill fixed left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border py-2 pl-3.5 pr-2 text-xs shadow-xl backdrop-blur-md"
+          className="toast-pill fixed left-1/2 z-30 flex w-max max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-full border py-2 pl-3.5 pr-2 text-xs shadow-xl backdrop-blur-md"
           style={{
             bottom: syncNotice ? '7.25rem' : '4rem',
             backgroundColor: theme.panelBg,
@@ -1638,12 +1669,12 @@ export function ReaderPage({
             borderColor: theme.panelBorder,
           }}
         >
-          <span className="whitespace-nowrap font-medium">已读完本书，标记为已读？</span>
+          <span className="truncate font-medium">已读完本书，标记为已读？</span>
           <button
             type="button"
             onClick={() => void handleMarkFinished()}
             disabled={markingFinished}
-            className="pressable inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-60"
+            className="pressable inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-60"
             style={{ backgroundColor: theme.isDark ? '#B85A36' : '#A64B2A' }}
           >
             {markingFinished ? '标记中…' : '标记已读'}
@@ -1652,7 +1683,7 @@ export function ReaderPage({
             type="button"
             onClick={dismissFinishPrompt}
             aria-label="忽略已读完提示"
-            className="pressable rounded-full p-1 opacity-70 hover:opacity-100"
+            className="pressable shrink-0 rounded-full p-1 opacity-70 hover:opacity-100"
             style={{ color: theme.muted }}
           >
             <X className="h-3.5 w-3.5" />

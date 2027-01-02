@@ -145,38 +145,55 @@ const PAPER_OPTICS: Record<
   }
 > = {
   light: {
-    paperBg: '#FFFFFF',
-    backPaperBg: '#F4F0E8',
+    paperBg: '#FCFAF6',
+    backPaperBg: '#F2EDE3',
     backInkOpacity: 0.11,
     frontCreaseShade:
-      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.03) 50%, rgba(28,25,23,0.12) 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(32,29,26,0.03) 50%, rgba(32,29,26,0.12) 100%)',
     curlCylinderLight:
-      'linear-gradient(90deg, rgba(255,255,255,0.55) 0%, rgba(220,213,200,0.34) 4%, rgba(242,237,228,0.18) 24%, rgba(255,255,255,0.68) 58%, rgba(255,255,255,0.36) 76%, rgba(28,25,23,0.14) 94%, rgba(28,25,23,0.24) 100%)',
+      'linear-gradient(90deg, rgba(255,253,249,0.55) 0%, rgba(220,213,200,0.34) 4%, rgba(242,237,228,0.18) 24%, rgba(255,255,255,0.68) 58%, rgba(255,253,249,0.36) 76%, rgba(32,29,26,0.14) 94%, rgba(32,29,26,0.24) 100%)',
     backEdgeRim: 'inset 1px 0 0 rgba(255,255,255,0.45)',
     castShadow:
-      'linear-gradient(90deg, rgba(28,25,23,0.32) 0%, rgba(28,25,23,0.16) 20%, rgba(28,25,23,0.06) 48%, rgba(28,25,23,0.015) 78%, transparent 100%)',
+      'linear-gradient(90deg, rgba(32,29,26,0.32) 0%, rgba(32,29,26,0.16) 20%, rgba(32,29,26,0.06) 48%, rgba(32,29,26,0.015) 78%, transparent 100%)',
     edgeDropShadow:
-      'linear-gradient(270deg, rgba(28,25,23,0.24) 0%, rgba(28,25,23,0.10) 32%, rgba(28,25,23,0.025) 68%, transparent 100%)',
+      'linear-gradient(270deg, rgba(32,29,26,0.24) 0%, rgba(32,29,26,0.10) 32%, rgba(32,29,26,0.025) 68%, transparent 100%)',
     spineCrease:
-      'linear-gradient(90deg, transparent 0%, rgba(28,25,23,0.07) 35%, rgba(28,25,23,0.17) 50%, rgba(28,25,23,0.06) 65%, transparent 100%)',
-    reducedVeil: 'rgba(255,255,255,0.45)',
+      'linear-gradient(90deg, transparent 0%, rgba(32,29,26,0.07) 35%, rgba(32,29,26,0.17) 50%, rgba(32,29,26,0.06) 65%, transparent 100%)',
+    reducedVeil: 'rgba(252,250,246,0.45)',
   },
   sepia: {
-    paperBg: '#F5ECD9',
-    backPaperBg: '#EAE0C8',
+    paperBg: '#F4ECD8',
+    backPaperBg: '#E9DFC6',
     backInkOpacity: 0.11,
     frontCreaseShade:
-      'linear-gradient(90deg, transparent 0%, rgba(59,47,47,0.04) 50%, rgba(59,47,47,0.14) 100%)',
+      'linear-gradient(90deg, transparent 0%, rgba(54,43,34,0.04) 50%, rgba(54,43,34,0.14) 100%)',
     curlCylinderLight:
-      'linear-gradient(90deg, rgba(255,250,240,0.52) 0%, rgba(206,188,156,0.36) 4%, rgba(235,221,196,0.20) 24%, rgba(255,251,242,0.68) 58%, rgba(246,236,216,0.34) 76%, rgba(59,47,47,0.16) 94%, rgba(59,47,47,0.27) 100%)',
+      'linear-gradient(90deg, rgba(255,250,240,0.52) 0%, rgba(206,188,156,0.36) 4%, rgba(235,221,196,0.20) 24%, rgba(255,251,242,0.68) 58%, rgba(246,236,216,0.34) 76%, rgba(54,43,34,0.16) 94%, rgba(54,43,34,0.27) 100%)',
     backEdgeRim: 'inset 1px 0 0 rgba(255,250,240,0.40)',
     castShadow:
-      'linear-gradient(90deg, rgba(59,47,47,0.34) 0%, rgba(59,47,47,0.17) 22%, rgba(59,47,47,0.065) 50%, rgba(59,47,47,0.016) 80%, transparent 100%)',
+      'linear-gradient(90deg, rgba(54,43,34,0.34) 0%, rgba(54,43,34,0.17) 22%, rgba(54,43,34,0.065) 50%, rgba(54,43,34,0.016) 80%, transparent 100%)',
     edgeDropShadow:
-      'linear-gradient(270deg, rgba(59,47,47,0.26) 0%, rgba(59,47,47,0.11) 34%, rgba(59,47,47,0.025) 70%, transparent 100%)',
+      'linear-gradient(270deg, rgba(54,43,34,0.26) 0%, rgba(54,43,34,0.11) 34%, rgba(54,43,34,0.025) 70%, transparent 100%)',
     spineCrease:
       'linear-gradient(90deg, transparent 0%, rgba(82,60,36,0.09) 35%, rgba(82,60,36,0.19) 50%, rgba(82,60,36,0.07) 65%, transparent 100%)',
-    reducedVeil: 'rgba(245,236,217,0.45)',
+    reducedVeil: 'rgba(244,236,216,0.45)',
+  },
+  sage: {
+    paperBg: '#E7EFE4',
+    backPaperBg: '#DCE6D8',
+    backInkOpacity: 0.105,
+    frontCreaseShade:
+      'linear-gradient(90deg, transparent 0%, rgba(35,48,39,0.04) 50%, rgba(35,48,39,0.13) 100%)',
+    curlCylinderLight:
+      'linear-gradient(90deg, rgba(246,251,244,0.50) 0%, rgba(182,198,177,0.34) 4%, rgba(218,229,214,0.20) 24%, rgba(248,253,246,0.66) 58%, rgba(232,241,229,0.34) 76%, rgba(35,48,39,0.15) 94%, rgba(35,48,39,0.25) 100%)',
+    backEdgeRim: 'inset 1px 0 0 rgba(246,251,244,0.38)',
+    castShadow:
+      'linear-gradient(90deg, rgba(35,48,39,0.32) 0%, rgba(35,48,39,0.16) 22%, rgba(35,48,39,0.06) 50%, rgba(35,48,39,0.015) 80%, transparent 100%)',
+    edgeDropShadow:
+      'linear-gradient(270deg, rgba(35,48,39,0.24) 0%, rgba(35,48,39,0.10) 34%, rgba(35,48,39,0.025) 70%, transparent 100%)',
+    spineCrease:
+      'linear-gradient(90deg, transparent 0%, rgba(35,48,39,0.08) 35%, rgba(35,48,39,0.17) 50%, rgba(35,48,39,0.06) 65%, transparent 100%)',
+    reducedVeil: 'rgba(231,239,228,0.45)',
   },
   dark: {
     paperBg: '#1B1F27',
