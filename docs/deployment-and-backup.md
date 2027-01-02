@@ -83,15 +83,16 @@ sudo chown -R 1000:1000 /opt/books
      - `filename_encryption`：`standard`
      - `directory_name_encryption`：`true`
      - 设置强随机 `password` 和 `password2`（salt）。
-3. 复制到数据卷并授权 UID 1000：
+3. 复制到数据卷并授权 UID 1000（若当前 SSH 用户非 UID 1000，使用 `sudo` 以避免权限不足）：
    ```bash
-   cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
+   sudo cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
    sudo chown -R 1000:1000 /opt/books/data
-   chmod 600 /opt/books/data/rclone/rclone.conf
+   sudo chmod 600 /opt/books/data/rclone/rclone.conf
    ```
-4. 验证连通性：
+4. 验证连通性（`rclone.conf` 为 `600` 权限且归属 `1000:1000`，非 UID 1000 用户需加 `sudo`；若触发了 Token 刷新，请确认文件仍归属 `1000:1000`）：
    ```bash
-   rclone --config /opt/books/data/rclone/rclone.conf lsd gdrive-crypt:
+   sudo rclone --config /opt/books/data/rclone/rclone.conf lsd gdrive-crypt:
+   sudo chown 1000:1000 /opt/books/data/rclone/rclone.conf
    ```
 
 > **重要**：请务必将 `rclone.conf` 与加密口令备份至离线密码管理器！丢失 `password` / `password2` 将无法解密 Google Drive 上的任何电子书与数据库快照。
@@ -99,21 +100,21 @@ sudo chown -R 1000:1000 /opt/books
 ### 场景 B：从宿主机旧版 `rclone.conf` 与 `books-backup.timer` 平滑迁移
 如果你已经在宿主机上配置过 `~/.config/rclone/rclone.conf`（内含 `gdrive` 与 `gdrive-crypt`）及 `books-backup.timer`，请按以下步骤平滑迁移：
 
-1. **迁移 `rclone.conf` 到容器数据卷并授权 UID 1000**（原 `~/.config/rclone/rclone.conf` 可保留作离线备份，`gdrive` 与 `gdrive-crypt` 无需任何改动）：
+1. **迁移 `rclone.conf` 到容器数据卷并授权 UID 1000**（原 `~/.config/rclone/rclone.conf` 可保留作离线备份，`gdrive` 与 `gdrive-crypt` 无需任何改动；非 UID 1000 SSH 用户请保留 `sudo`）：
    ```bash
-   mkdir -p /opt/books/data/rclone /opt/books/data/objects
-   cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
+   sudo mkdir -p /opt/books/data/rclone /opt/books/data/objects
+   sudo cp ~/.config/rclone/rclone.conf /opt/books/data/rclone/rclone.conf
    sudo chown -R 1000:1000 /opt/books/data
-   chmod 600 /opt/books/data/rclone/rclone.conf
+   sudo chmod 600 /opt/books/data/rclone/rclone.conf
    ```
 2. **停用宿主机旧 `books-backup.timer`（必须执行）**：
-   旧脚本使用 `rclone sync`，若不关闭，一旦本地冷书被淘汰删除，宿主机 `rclone sync` 会误把 Google Drive 上的归档备份一并删掉，且会与容器内 `rclone` 争抢刷新 OAuth Token：
+   旧版 `backup-to-gdrive.sh` 运行的是 `rclone sync "r2:personal-library" "gdrive-crypt:books"`（以 R2 为源同步到 Google Drive，而非读取本地磁盘），若不关闭，它会把新上传并由容器备份到 `gdrive-crypt:books/` 的本地新书当成“远端多余文件”覆盖或删除，同时还会与容器内 `rclone` 争抢刷新 `rclone.conf` 中的 OAuth Token：
    ```bash
    sudo systemctl disable --now books-backup.timer
    ```
-3. **（可选，仅当旧 Cloudflare R2 主桶中已有电子书）一次性拷回本地磁盘**：
+3. **（可选，仅当旧 Cloudflare R2 主桶中已有电子书）一次性拷回本地磁盘**（使用原用户的 `~/.config/rclone/rclone.conf` 读取 `r2` 配置）：
    ```bash
-   rclone copy r2:personal-library /opt/books/data/objects --transfers 4
+   sudo rclone --config ~/.config/rclone/rclone.conf copy r2:personal-library /opt/books/data/objects --transfers 4
    sudo chown -R 1000:1000 /opt/books/data/objects
    ```
 
@@ -152,15 +153,15 @@ docker compose logs -f --tail=50
 2. 验收：用管理员账号登录进入 **管理后台** → **「存储与备份」** 卡片，点击 **「立即备份与清理」**，随后检查容器日志与 Google Drive 内容：
    ```bash
    docker compose logs --tail=50 library
-   rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
-   rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:books/
+   sudo rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
+   sudo rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:books/
    ```
 
 ---
 
 ## 五、自动备份、14 天冷书淘汰与按需回源说明
 
-- **只增不删的备份逻辑（绝不使用 `rclone sync`）**：容器按 `BACKUP_INTERVAL_HOURS`（默认 24 小时）定时运行维护任务，使用 `rclone copyto` 将未备份电子书正文与封面上传至 `gdrive-crypt:books/{storage_key}`，并通过 SQLite 原生 `VACUUM INTO` + gzip 流式压缩生成事务一致性快照上传至 `gdrive-crypt:db/library-YYYYMMDD-HHMMSS.db.gz`（保留最近 30 天）。
+- **只增不删的备份逻辑（绝不使用 `rclone sync`）**：容器按 `BACKUP_INTERVAL_HOURS`（默认 24 小时）定时运行维护任务，使用 `rclone copyto` 将未备份电子书正文上传至 `gdrive-crypt:books/{storage_key}`（如 `gdrive-crypt:books/books/{xx}/{sha}.{ext}`），并将封面上传至 `gdrive-crypt:books/{cover_key}`（如 `gdrive-crypt:books/covers/{file_id}/thumb.webp`）；同时通过 SQLite 原生 `VACUUM INTO` + gzip 流式压缩生成事务一致性快照上传至 `gdrive-crypt:db/library-YYYYMMDD-HHMMSS.db.gz`（保留最近 30 天）。
 - **14 天冷书安全淘汰与三重保护**：当 `parse_status = 'ready'` 的书在本地超过 `COLD_EVICT_AFTER_DAYS`（默认 14 天）未被打开或同步阅读进度时，先校验：
   1. 已存在本地备份标记 `backed_up_at`；
   2. 通过 `rclone lsjson --stat` 确认远端文件存在且字节数与 `size_bytes` 完全一致；
@@ -177,28 +178,29 @@ docker compose logs -f --tail=50
 ## 六、灾难恢复演练
 
 ### 1. 恢复 SQLite 数据库快照
+（若当前 SSH 用户本身就是 UID 1000，以下命令可省略 `sudo`；非 UID 1000 用户请使用 `sudo` 或以 root 执行，并在最后修正 `1000:1000` 权限。）
 ```bash
 # 1. 查看已加密归档的数据库历史快照（自动透明解密文件名）
-rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
+sudo rclone --config /opt/books/data/rclone/rclone.conf ls gdrive-crypt:db/
 
 # 2. 拉取、解压并校验最新快照
-rclone --config /opt/books/data/rclone/rclone.conf copyto gdrive-crypt:db/library-20270101-033000.db.gz /tmp/restore.db.gz
-gunzip /tmp/restore.db.gz
-sqlite3 /tmp/restore.db "PRAGMA integrity_check;"
+sudo rclone --config /opt/books/data/rclone/rclone.conf copyto gdrive-crypt:db/library-20270101-033000.db.gz /tmp/restore.db.gz
+sudo gunzip /tmp/restore.db.gz
+sudo sqlite3 /tmp/restore.db "PRAGMA integrity_check;"
 # 确认输出为 ok
 
 # 3. 停服后替换数据库（务必清理旧 -wal / -shm 文件并修正 UID 1000 权限）
 cd /opt/books && docker compose stop library
-cp /opt/books/data/library.db /opt/books/data/library.db.bak.$(date +%s) 2>/dev/null || true
-rm -f /opt/books/data/library.db-wal /opt/books/data/library.db-shm
-mv /tmp/restore.db /opt/books/data/library.db
+sudo cp /opt/books/data/library.db /opt/books/data/library.db.bak.$(date +%s) 2>/dev/null || true
+sudo rm -f /opt/books/data/library.db-wal /opt/books/data/library.db-shm
+sudo mv /tmp/restore.db /opt/books/data/library.db
 sudo chown 1000:1000 /opt/books/data/library.db
 ```
 
 ### 2. 恢复电子书对象文件到 `/opt/books/data/objects`
 ```bash
 # 将 Google Drive 中的加密电子书与封面全量拷贝回本地对象目录
-rclone --config /opt/books/data/rclone/rclone.conf copy gdrive-crypt:books /opt/books/data/objects --transfers 4
+sudo rclone --config /opt/books/data/rclone/rclone.conf copy gdrive-crypt:books /opt/books/data/objects --transfers 4
 sudo chown -R 1000:1000 /opt/books/data/objects
 
 # 重启容器

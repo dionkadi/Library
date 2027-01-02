@@ -97,7 +97,7 @@ Do **not** break these invariants when adding features or fixing bugs:
   - Before setting `storage_tier = 'cold'` and deleting the local file, **always** verify remote backup existence and exact byte size via `archive.stat_file("books/{storage_key}")`, and **always** re-check `last_accessed_at` inside the SQLite write transaction.
   - **Never delete `cover_key`** during cold eviction; covers remain on local disk.
   - **Never use `rclone sync`** for archive uploads (only `copyto` / `moveto` to `trash/YYYY-MM-DD/` on 30-day orphan GC), so evicted cold books are never deleted from Google Drive.
-- **Crash recovery & Singleflight restore:** `JobRunner::spawn_background` must call `reset_stale_running()` on boot to resume interrupted jobs and reset any stale `storage_tier = 'restoring'` rows back to `'cold'`. Concurrent cold-book restore requests must deduplicate via `RestoreCoordinator` (Singleflight per `file_id`) and update `restore_error` on failure so `?poll=1` returns `503 RESTORE_FAILED` rather than looping forever.
+- **Crash recovery & Singleflight restore:** `JobRunner::spawn_background` must call `reset_stale_running()` on boot to resume interrupted jobs and reset any stale `storage_tier = 'restoring'` rows back to `'cold'`. Concurrent cold-book restore requests must deduplicate via `in_flight_restores` / `InFlightRestoreGuard` inside `LibraryService::ensure_local_or_restore` (`backend/src/library/service.rs`, Singleflight per `file_id`) and update `restore_error` on failure so `?poll=1` returns `503 RESTORE_FAILED` rather than looping forever.
 
 ### 4.3 Security, Privacy & Compression Invariants
 - **Argon2id:** Keep OWASP-compliant 1C2G-safe parameters (`m=19_456 KiB, t=2, p=1`).
