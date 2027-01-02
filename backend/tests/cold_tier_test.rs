@@ -1799,3 +1799,147 @@ async fn admin_storage_status_and_maintenance_endpoints_enforce_admin_role() {
     .await
     .expect("maintenance should finish");
 }
+
+struct HeadCountingStorage {
+    inner: Arc<LocalDiskStorage>,
+    head_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Storage for HeadCountingStorage {
+    async fn presign_put(
+        &self,
+        key: &str,
+        content_type: &str,
+        size_bytes: u64,
+        ttl: Duration,
+    ) -> Result<personal_library::storage::PresignedUrl, AppError> {
+        self.inner
+            .presign_put(key, content_type, size_bytes, ttl)
+            .await
+    }
+
+    async fn presign_get(
+        &self,
+        key: &str,
+        ttl: Duration,
+        download_filename: Option<&str>,
+    ) -> Result<personal_library::storage::PresignedUrl, AppError> {
+        self.inner.presign_get(key, ttl, download_filename).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<personal_library::storage::ObjectMeta>, AppError> {
+        self.head_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.head(key).await
+    }
+
+    async fn put_bytes(&self, key: &str, data: Vec<u8>, content_type: &str) -> Result<(), AppError> {
+        self.inner.put_bytes(key, data, content_type).await
+    }
+
+    async fn download_to_file(&self, key: &str, dest: &Path) -> Result<(), AppError> {
+        self.inner.download_to_file(key, dest).await
+    }
+
+    async fn open_stream(
+        &self,
+        key: &str,
+        range: Option<&str>,
+    ) -> Result<personal_library::storage::StreamedObject, AppError> {
+        self.inner.open_stream(key, range).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), AppError> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn file_url_and_stream_skip_storage_head_when_no_local_storage() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(LocalDiskStorage::new(
+        dir.path().to_path_buf(),
+        None,
+        "test-secret-key-at-least-32-bytes".into(),
+    ));
+    let head_calls = Arc::new(AtomicUsize::new(0));
+    let storage: Arc<dyn Storage> = Arc::new(HeadCountingStorage {
+        inner: local.clone(),
+        head_calls: head_calls.clone(),
+    });
+    let jobs = Arc::new(JobRunner::new(pools.clone(), storage.clone()));
+    assert!(!jobs.has_local_storage());
+
+    let lib = Arc::new(
+        LibraryService::new(
+            pools.clone(),
+            storage.clone(),
+            jobs,
+            200 * 1024 * 1024,
+            500 * 1024 * 1024,
+        )
+        .with_storage_info("r2", "none", 14),
+    );
+    let app = library_router(Arc::new(LibraryApiState {
+        library: lib,
+        jwt_secret: TEST_JWT_SECRET.to_string(),
+    }));
+
+    let user_id = seed_user(&pools, "kate").await;
+    let token = sign_access_token(&user_id, "member", TEST_JWT_SECRET).unwrap();
+    let epub = make_epub_bytes("R2 Mode Book");
+    let storage_key = "books/r2/no-head.epub";
+    local
+        .put_bytes(storage_key, epub.clone(), "application/epub+zip")
+        .await
+        .unwrap();
+    let now = now_ms();
+    let (_file_id, book_id) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "R2 Mode Book",
+        storage_key,
+        None,
+        epub.len() as i64,
+        "ready",
+        "local",
+        None,
+        None,
+        now,
+        now,
+    )
+    .await;
+    let book_id = book_id.unwrap();
+
+    let url_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(url_resp.status(), StatusCode::OK);
+
+    let stream_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let streamed = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(streamed.as_ref(), epub.as_slice());
+
+    assert_eq!(head_calls.load(Ordering::SeqCst), 0);
+}

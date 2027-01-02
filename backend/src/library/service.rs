@@ -434,26 +434,24 @@ impl LibraryService {
         storage_key: &str,
         storage_tier: &str,
         backed_up_at: Option<i64>,
-        restore_error: Option<String>,
         poll: bool,
     ) -> Result<bool, AppError> {
-        let effective_tier = if storage_tier == "local" {
+        let was_missing_on_disk = if storage_tier == "local" {
+            if !self.jobs.has_local_storage() {
+                return Ok(true);
+            }
             if self.storage.head(storage_key).await?.is_none() {
                 if backed_up_at.is_some() && self.jobs.has_archive() {
-                    "cold"
+                    true
                 } else {
                     return Err(AppError::NotFound("book file not found in storage".into()));
                 }
             } else {
-                "local"
+                return Ok(true);
             }
         } else {
-            storage_tier
+            false
         };
-
-        if effective_tier == "local" {
-            return Ok(true);
-        }
 
         if !self.jobs.has_archive() {
             return Err(AppError::ServiceUnavailable(
@@ -461,52 +459,71 @@ impl LibraryService {
             ));
         }
 
-        // Single check-and-insert under one lock avoids TOCTOU between checking
-        // in-flight state for ?poll=1 and starting a new restore task.
-        let inserted = {
+        // Acquire the singleflight slot before re-reading DB state so no request can
+        // act on a stale 'cold' / restore_error snapshot after a restore just committed.
+        let guard = {
             let mut set = self
                 .in_flight_restores
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if set.contains(file_id) {
-                false
-            } else {
-                if poll && effective_tier == "cold" {
-                    if let Some(err) = restore_error {
-                        return Err(AppError::ServiceUnavailable(err));
-                    }
-                }
-                set.insert(file_id.to_string())
+                return Ok(false);
+            }
+            set.insert(file_id.to_string());
+            InFlightRestoreGuard {
+                in_flight: self.in_flight_restores.clone(),
+                file_id: file_id.to_string(),
             }
         };
 
-        if inserted {
-            let guard = InFlightRestoreGuard {
-                in_flight: self.in_flight_restores.clone(),
-                file_id: file_id.to_string(),
-            };
-            let now = now_ms();
-            // Transition DB to 'restoring' before returning 202 so an immediate
-            // ?poll=1 never observes stale 'cold' + restore_error.
-            sqlx::query(
-                "UPDATE book_files
-                 SET storage_tier = 'restoring', restore_error = NULL, updated_at = ?1
-                 WHERE id = ?2",
-            )
-            .bind(now)
-            .bind(file_id)
-            .execute(&self.pools.write)
-            .await?;
+        let fresh: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT storage_tier, restore_error FROM book_files WHERE id = ?1")
+                .bind(file_id)
+                .fetch_optional(&self.pools.read)
+                .await?;
+        let Some((fresh_tier, fresh_restore_error)) = fresh else {
+            return Err(AppError::NotFound("book file not found".into()));
+        };
 
-            let jobs = self.jobs.clone();
-            let fid = file_id.to_string();
-            tokio::spawn(async move {
-                let _guard = guard;
-                if let Err(e) = jobs.restore_book_file(&fid).await {
-                    tracing::warn!(file_id = %fid, error = %e, "on-demand cold book restore failed");
-                }
-            });
+        if !was_missing_on_disk && fresh_tier == "local" {
+            return Ok(true);
         }
+        if was_missing_on_disk && self.storage.head(storage_key).await?.is_some() {
+            return Ok(true);
+        }
+        if poll && fresh_tier == "cold" {
+            if let Some(err) = fresh_restore_error {
+                return Err(AppError::ServiceUnavailable(err));
+            }
+        }
+
+        let now = now_ms();
+        let was_missing_flag: i64 = if was_missing_on_disk { 1 } else { 0 };
+        // Transition DB to 'restoring' before returning 202 so an immediate
+        // ?poll=1 never observes stale 'cold' + restore_error. Guard against
+        // racing with a concurrent transition back to 'local'.
+        let updated = sqlx::query(
+            "UPDATE book_files
+             SET storage_tier = 'restoring', restore_error = NULL, updated_at = ?1
+             WHERE id = ?2 AND (?3 = 1 OR storage_tier IN ('cold', 'restoring'))",
+        )
+        .bind(now)
+        .bind(file_id)
+        .bind(was_missing_flag)
+        .execute(&self.pools.write)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(true);
+        }
+
+        let jobs = self.jobs.clone();
+        let fid = file_id.to_string();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Err(e) = jobs.restore_book_file(&fid).await {
+                tracing::warn!(file_id = %fid, error = %e, "on-demand cold book restore failed");
+            }
+        });
 
         Ok(false)
     }
@@ -531,15 +548,14 @@ impl LibraryService {
         book_id: &str,
         poll: bool,
     ) -> Result<FileUrlOutcome, AppError> {
-        let (file_id, storage_key, storage_tier, backed_up_at, restore_error, last_accessed_at): (
+        let (file_id, storage_key, storage_tier, backed_up_at, last_accessed_at): (
             String,
             String,
             String,
             Option<i64>,
-            Option<String>,
             i64,
         ) = sqlx::query_as(
-            "SELECT bf.id, bf.storage_key, bf.storage_tier, bf.backed_up_at, bf.restore_error, bf.last_accessed_at
+            "SELECT bf.id, bf.storage_key, bf.storage_tier, bf.backed_up_at, bf.last_accessed_at
              FROM user_books ub
              JOIN books b ON b.id = ub.book_id
              JOIN book_files bf ON bf.id = b.file_id
@@ -552,14 +568,7 @@ impl LibraryService {
         .ok_or_else(|| AppError::NotFound("book not in user library".into()))?;
 
         if !self
-            .ensure_local_or_restore(
-                &file_id,
-                &storage_key,
-                &storage_tier,
-                backed_up_at,
-                restore_error,
-                poll,
-            )
+            .ensure_local_or_restore(&file_id, &storage_key, &storage_tier, backed_up_at, poll)
             .await?
         {
             return Ok(FileUrlOutcome::Restoring {
@@ -582,16 +591,15 @@ impl LibraryService {
         range: Option<&str>,
         poll: bool,
     ) -> Result<StreamOutcome, AppError> {
-        let (
-            file_id,
-            storage_key,
-            format,
-            storage_tier,
-            backed_up_at,
-            restore_error,
-            last_accessed_at,
-        ): (String, String, String, String, Option<i64>, Option<String>, i64) = sqlx::query_as(
-            "SELECT bf.id, bf.storage_key, bf.format, bf.storage_tier, bf.backed_up_at, bf.restore_error, bf.last_accessed_at
+        let (file_id, storage_key, format, storage_tier, backed_up_at, last_accessed_at): (
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT bf.id, bf.storage_key, bf.format, bf.storage_tier, bf.backed_up_at, bf.last_accessed_at
              FROM user_books ub
              JOIN books b ON b.id = ub.book_id
              JOIN book_files bf ON bf.id = b.file_id
@@ -604,14 +612,7 @@ impl LibraryService {
         .ok_or_else(|| AppError::NotFound("book not in user library".into()))?;
 
         if !self
-            .ensure_local_or_restore(
-                &file_id,
-                &storage_key,
-                &storage_tier,
-                backed_up_at,
-                restore_error,
-                poll,
-            )
+            .ensure_local_or_restore(&file_id, &storage_key, &storage_tier, backed_up_at, poll)
             .await?
         {
             return Ok(StreamOutcome::Restoring {
@@ -895,4 +896,105 @@ fn escape_like(input: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::archive::ArchiveBackend;
+    use crate::storage::local::LocalDiskStorage;
+    use async_trait::async_trait;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingArchive {
+        downloads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ArchiveBackend for CountingArchive {
+        async fn upload_file(&self, _local_path: &Path, _remote_path: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn download_file(&self, _remote_path: &str, _dest_path: &Path) -> Result<(), AppError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::Internal("should not download".into()))
+        }
+        async fn stat_file(&self, _remote_path: &str) -> Result<Option<u64>, AppError> {
+            Ok(None)
+        }
+        async fn move_to_trash(&self, _src: &str, _trash: &str) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn prune_older_than(&self, _dir: &str, _days: u64) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_local_or_restore_rereads_db_after_acquiring_singleflight_slot() {
+        let pools = DbPools::connect_in_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalDiskStorage::new(
+            dir.path().to_path_buf(),
+            None,
+            "test-secret-key-at-least-32-bytes".into(),
+        ));
+        let archive = Arc::new(CountingArchive {
+            downloads: AtomicUsize::new(0),
+        });
+        let jobs = Arc::new(JobRunner::with_archive(
+            pools.clone(),
+            local.clone(),
+            Some(local.clone()),
+            Some(archive.clone()),
+            24,
+            14,
+        ));
+        let lib = LibraryService::new(
+            pools.clone(),
+            local.clone(),
+            jobs,
+            200 * 1024 * 1024,
+            500 * 1024 * 1024,
+        );
+
+        let now = now_ms();
+        let file_id = new_id();
+        let storage_key = "books/aa/stale-race.epub";
+        sqlx::query(
+            "INSERT INTO book_files (id, sha256, format, size_bytes, storage_key, parse_status, storage_tier, backed_up_at, restore_error, last_accessed_at, created_at, updated_at)
+             VALUES (?1, ?2, 'epub', 10, ?3, 'ready', 'local', ?4, NULL, ?4, ?4, ?4)",
+        )
+        .bind(&file_id)
+        .bind(format!("{}{}", new_id().replace('-', ""), new_id().replace('-', "")))
+        .bind(storage_key)
+        .bind(now)
+        .execute(&pools.write)
+        .await
+        .unwrap();
+
+        // Simulate stale initial read saying 'cold' after an in-flight restore just committed 'local'
+        assert!(lib
+            .ensure_local_or_restore(&file_id, storage_key, "cold", Some(now), false)
+            .await
+            .unwrap());
+        assert!(lib
+            .ensure_local_or_restore(&file_id, storage_key, "cold", Some(now), true)
+            .await
+            .unwrap());
+
+        let tier: String = sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+            .bind(&file_id)
+            .fetch_one(&pools.read)
+            .await
+            .unwrap();
+        assert_eq!(tier, "local");
+        assert_eq!(archive.downloads.load(Ordering::SeqCst), 0);
+        assert!(lib
+            .in_flight_restores
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
 }

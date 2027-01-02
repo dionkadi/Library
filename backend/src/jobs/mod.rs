@@ -151,6 +151,10 @@ impl JobRunner {
         self.archive.is_some()
     }
 
+    pub fn has_local_storage(&self) -> bool {
+        self.local_storage.is_some()
+    }
+
     pub fn notify(&self) {
         self.notify.notify_one();
     }
