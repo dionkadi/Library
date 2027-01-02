@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, apiClient } from '../../../api/client';
 import { loadBookSource } from '../bookLoader';
 
 describe('loadBookSource mobile fallback', () => {
@@ -54,5 +55,170 @@ describe('loadBookSource mobile fallback', () => {
     );
     expect(source).toBeInstanceOf(File);
     expect((source as File).name).toBe('book-3.pdf');
+  });
+
+  it('polls with ?poll=1 on 202 restoring response and reports restoring status until ready', async () => {
+    const statuses: string[] = [];
+    const epubBlob = new Blob(['restored-epub'], { type: 'application/epub+zip' });
+    const requestSignedUrl = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 'restoring' as const, retryAfterMs: 1 })
+      .mockResolvedValueOnce({ status: 'restoring' as const, retryAfterMs: 1 })
+      .mockResolvedValueOnce({ status: 'ready' as const, url: '/api/storage/direct/tok' });
+
+    const source = await loadBookSource(
+      'book-cold',
+      'epub',
+      {
+        getCached: vi.fn().mockResolvedValue(null),
+        putCached: vi.fn().mockResolvedValue(undefined),
+        requestSignedUrl,
+        fetchDirect: vi.fn().mockResolvedValue(new Response(epubBlob, { status: 200 })),
+        fetchProxyBlob: vi.fn(),
+        sleep: async () => {},
+      },
+      { onStatus: (s) => statuses.push(s) },
+    );
+
+    expect(requestSignedUrl).toHaveBeenNthCalledWith(1, 'book-cold', false);
+    expect(requestSignedUrl).toHaveBeenNthCalledWith(2, 'book-cold', true);
+    expect(requestSignedUrl).toHaveBeenNthCalledWith(3, 'book-cold', true);
+    expect(statuses).toContain('restoring');
+    expect(source).toBeInstanceOf(File);
+  });
+
+  it('surfaces RESTORE_FAILED error immediately when poll returns 503 without falling back', async () => {
+    const fetchProxyBlob = vi.fn();
+    const fetchDirect = vi.fn();
+    const requestSignedUrl = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 'restoring' as const, retryAfterMs: 1 })
+      .mockRejectedValueOnce(new ApiError(503, 'RESTORE_FAILED', 'Google Drive 取回失败'));
+
+    await expect(
+      loadBookSource('book-fail', 'epub', {
+        getCached: vi.fn().mockResolvedValue(null),
+        putCached: vi.fn(),
+        requestSignedUrl,
+        fetchDirect,
+        fetchProxyBlob,
+        sleep: async () => {},
+      }),
+    ).rejects.toMatchObject({ status: 503, code: 'RESTORE_FAILED' });
+
+    expect(fetchDirect).not.toHaveBeenCalled();
+    expect(fetchProxyBlob).not.toHaveBeenCalled();
+  });
+
+  it('surfaces RESTORE_FAILED error immediately for PDF without falling back to proxy stream', async () => {
+    const fetchProxyBlob = vi.fn();
+    const fetchDirect = vi.fn();
+    const requestSignedUrl = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(503, 'RESTORE_FAILED', 'Google Drive 取回失败'));
+
+    await expect(
+      loadBookSource('book-pdf-fail', 'pdf', {
+        getCached: vi.fn().mockResolvedValue(null),
+        putCached: vi.fn(),
+        requestSignedUrl,
+        fetchDirect,
+        fetchProxyBlob,
+        sleep: async () => {},
+      }),
+    ).rejects.toMatchObject({ status: 503, code: 'RESTORE_FAILED' });
+
+    expect(fetchDirect).not.toHaveBeenCalled();
+    expect(fetchProxyBlob).not.toHaveBeenCalled();
+  });
+
+  it('aborts restore polling promptly when signal is aborted', async () => {
+    const controller = new AbortController();
+    const requestSignedUrl = vi.fn().mockImplementation(async () => {
+      controller.abort();
+      return { status: 'restoring' as const, retryAfterMs: 5000 };
+    });
+
+    await expect(
+      loadBookSource(
+        'book-abort',
+        'epub',
+        {
+          getCached: vi.fn().mockResolvedValue(null),
+          putCached: vi.fn(),
+          requestSignedUrl,
+          fetchDirect: vi.fn(),
+          fetchProxyBlob: vi.fn(),
+        },
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('aborts during sleep between restore polls when signal aborts', async () => {
+    const controller = new AbortController();
+    const requestSignedUrl = vi.fn().mockImplementation(async () => {
+      setTimeout(() => controller.abort(), 5);
+      return { status: 'restoring' as const, retryAfterMs: 10_000 };
+    });
+
+    await expect(
+      loadBookSource(
+        'book-abort-sleep',
+        'epub',
+        {
+          getCached: vi.fn().mockResolvedValue(null),
+          putCached: vi.fn(),
+          requestSignedUrl,
+          fetchDirect: vi.fn(),
+          fetchProxyBlob: vi.fn(),
+        },
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(requestSignedUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns cached File immediately without calling requestSignedUrl', async () => {
+    const cachedFile = new File(['cached'], 'book-cached.epub', { type: 'application/epub+zip' });
+    const requestSignedUrl = vi.fn();
+
+    const source = await loadBookSource('book-cached', 'epub', {
+      getCached: vi.fn().mockResolvedValue(cachedFile),
+      putCached: vi.fn(),
+      requestSignedUrl,
+      fetchDirect: vi.fn(),
+      fetchProxyBlob: vi.fn(),
+    });
+
+    expect(source).toBe(cachedFile);
+    expect(requestSignedUrl).not.toHaveBeenCalled();
+  });
+});
+
+describe('apiClient 202 Accepted handling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns undefined for empty 202 Accepted responses', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 202 }));
+    const result = await apiClient.request<void>('/api/admin/storage/maintenance', {
+      method: 'POST',
+    });
+    expect(result).toBeUndefined();
+  });
+
+  it('parses JSON body for 202 restoring responses', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'restoring', retry_after_ms: 2000 }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const result = await apiClient.request<{ status: string; retry_after_ms: number }>(
+      '/api/books/b-1/file-url',
+    );
+    expect(result).toEqual({ status: 'restoring', retry_after_ms: 2000 });
   });
 });

@@ -8,6 +8,7 @@ export interface LocalUserBook {
   authors_json: string;
   format: 'epub' | 'pdf';
   parse_status: 'uploading' | 'pending' | 'ready' | 'failed';
+  storage_tier?: 'local' | 'restoring' | 'cold';
   cover_key: string | null;
   page_count: number | null;
   shelf_status: 'unread' | 'reading' | 'finished' | 'archived';

@@ -97,10 +97,14 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}, allowR
     throw new ApiError(res.status, code, message);
   }
 
-  if (res.status === 204) {
+  if (res.status === 204 || res.headers.get('content-length') === '0') {
     return undefined as T;
   }
-  return (await res.json()) as T;
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 /** Fetch a binary resource (e.g. private book cover) with bearer auth + auto refresh. */

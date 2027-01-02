@@ -3,14 +3,16 @@ import {
   Check,
   Clock,
   Copy,
+  HardDrive,
   KeyRound,
   Laptop,
+  RefreshCw,
   Smartphone,
   ShieldAlert,
   Loader2,
   UserPlus,
 } from 'lucide-react';
-import { apiClient } from '../../api/client';
+import { ApiError, apiClient } from '../../api/client';
 import { HoldActionButton } from '../../components/HoldActionButton';
 import { toast } from '../../components/Toast';
 import { formatDeviceName } from '../../utils/deviceLabel';
@@ -31,6 +33,46 @@ interface GeneratedInvite {
   code: string;
   role: 'member' | 'admin';
   expiresAt: number;
+}
+
+interface MaintenanceReport {
+  books_backed_up: number;
+  covers_backed_up: number;
+  db_snapshot_uploaded: boolean;
+  books_evicted: number;
+  orphans_cleaned: number;
+  stale_chunks_cleaned: number;
+}
+
+interface StorageStatus {
+  storage_backend: string;
+  archive_backend: string;
+  cold_evict_after_days: number;
+  local_book_count: number;
+  cold_book_count: number;
+  restoring_book_count: number;
+  unbacked_book_count: number;
+  local_bytes: number;
+  maintenance_running: boolean;
+  last_run_at: number | null;
+  last_report: MaintenanceReport | null;
+  last_error: string | null;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatReportSummary(report: MaintenanceReport): string {
+  return [
+    `备份 ${report.books_backed_up} 本书 / ${report.covers_backed_up} 张封面`,
+    `DB 快照${report.db_snapshot_uploaded ? '已上传' : '未上传'}`,
+    `归档回收 ${report.books_evicted} 本`,
+    `清理孤儿 ${report.orphans_cleaned} 个 / 过期分片 ${report.stale_chunks_cleaned} 个`,
+  ].join(' · ');
 }
 
 function isMobileDevice(name: string): boolean {
@@ -70,8 +112,69 @@ export function AdminPage({
   const [copied, setCopied] = useState(false);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [currentDeviceId, setCurrentDeviceId] = useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [storageLoading, setStorageLoading] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [startingMaintenance, setStartingMaintenance] = useState(false);
   const mountedRef = useRef(true);
   const sessionsSeqRef = useRef(0);
+  const storageSeqRef = useRef(0);
+  const storagePollTimerRef = useRef<number | null>(null);
+
+  function clearStoragePollTimer() {
+    if (storagePollTimerRef.current !== null) {
+      window.clearTimeout(storagePollTimerRef.current);
+      storagePollTimerRef.current = null;
+    }
+  }
+
+  async function loadStorageStatus() {
+    clearStoragePollTimer();
+    const seq = ++storageSeqRef.current;
+    try {
+      const data = await apiClient.request<StorageStatus>('/api/admin/storage/status');
+      if (seq !== storageSeqRef.current || !mountedRef.current) return;
+      setStorageStatus(data);
+      setStorageError(null);
+      if (data.maintenance_running) {
+        storagePollTimerRef.current = window.setTimeout(() => {
+          storagePollTimerRef.current = null;
+          void loadStorageStatus();
+        }, 3000);
+      }
+    } catch (err) {
+      if (seq !== storageSeqRef.current || !mountedRef.current) return;
+      setStorageError(err instanceof Error ? err.message : '加载存储状态失败');
+    } finally {
+      if (seq === storageSeqRef.current && mountedRef.current) {
+        setStorageLoading(false);
+      }
+    }
+  }
+
+  async function triggerMaintenance() {
+    if (startingMaintenance || storageStatus?.maintenance_running) return;
+    setStartingMaintenance(true);
+    try {
+      await apiClient.request<void>('/api/admin/storage/maintenance', { method: 'POST' });
+      toast('已启动备份与清理任务', 'success');
+      if (mountedRef.current) {
+        setStorageStatus((prev) => (prev ? { ...prev, maintenance_running: true } : prev));
+      }
+      void loadStorageStatus();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast('备份与清理任务已在运行中');
+        void loadStorageStatus();
+      } else {
+        toast('启动备份与清理失败', 'error');
+      }
+    } finally {
+      if (mountedRef.current) {
+        setStartingMaintenance(false);
+      }
+    }
+  }
 
   async function loadSessions() {
     const seq = ++sessionsSeqRef.current;
@@ -89,6 +192,7 @@ export function AdminPage({
     mountedRef.current = true;
     let active = true;
     void loadSessions();
+    void loadStorageStatus();
     syncEngine
       .getOrCreateDeviceId()
       .then((id) => {
@@ -101,6 +205,8 @@ export function AdminPage({
       active = false;
       mountedRef.current = false;
       sessionsSeqRef.current += 1;
+      storageSeqRef.current += 1;
+      clearStoragePollTimer();
     };
   }, []);
 
@@ -347,6 +453,103 @@ export function AdminPage({
             })}
           </ul>
         )}
+      </section>
+
+      {/* Storage & Backup Card */}
+      <section
+        data-testid="admin-storage-section"
+        className="rounded-2xl border border-stone-900/[0.08] bg-white p-4 shadow-2xs sm:p-5"
+      >
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#F7EBE5] text-[#A64B2A]">
+              <HardDrive className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-[#1C1917]">存储与备份</h2>
+              <p className="text-[11px] text-stone-500">
+                本地容量统计、冷书归档状态与云端备份维护
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={startingMaintenance || Boolean(storageStatus?.maintenance_running)}
+            onClick={() => void triggerMaintenance()}
+            className="pressable inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#1C1917] px-3.5 py-2 text-xs font-medium text-[#FAF8F4] hover:bg-[#2E2925] disabled:opacity-50"
+          >
+            {startingMaintenance || storageStatus?.maintenance_running ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {storageStatus?.maintenance_running ? '备份与清理中…' : '立即备份与清理'}
+            </span>
+          </button>
+        </div>
+
+        {storageLoading && !storageStatus ? (
+          <p className="py-4 text-center text-xs text-stone-500">正在加载存储状态…</p>
+        ) : storageError && !storageStatus ? (
+          <p className="py-4 text-center text-xs text-rose-600">{storageError}</p>
+        ) : storageStatus ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+              {[
+                { label: '本地书籍', value: `${storageStatus.local_book_count} 本` },
+                { label: '冷存归档', value: `${storageStatus.cold_book_count} 本` },
+                { label: '取回中', value: `${storageStatus.restoring_book_count} 本` },
+                { label: '待备份', value: `${storageStatus.unbacked_book_count} 本` },
+                { label: '本地占用', value: formatBytes(storageStatus.local_bytes) },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-xl bg-[#FAF8F4] px-3 py-2.5 ring-1 ring-stone-900/[0.06]"
+                >
+                  <p className="text-[10px] font-medium text-stone-500">{item.label}</p>
+                  <p className="mt-0.5 text-sm font-semibold text-[#1C1917] tabular-nums">
+                    {item.value}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-1 text-[11px] text-stone-600">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span>主存储：{storageStatus.storage_backend}</span>
+                <span aria-hidden="true">·</span>
+                <span>归档：{storageStatus.archive_backend}</span>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums">
+                  自动归档：
+                  {storageStatus.cold_evict_after_days > 0
+                    ? `${storageStatus.cold_evict_after_days} 天未读`
+                    : '未启用'}
+                </span>
+              </p>
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                <Clock className="h-3 w-3 shrink-0 text-stone-400" />
+                <span>
+                  上次维护：
+                  {storageStatus.last_run_at
+                    ? `${formatExpiresAt(storageStatus.last_run_at)}（${formatRelative(storageStatus.last_run_at)}）`
+                    : '尚未执行'}
+                </span>
+              </p>
+              {storageStatus.last_report && (
+                <p className="text-stone-500">{formatReportSummary(storageStatus.last_report)}</p>
+              )}
+              {storageStatus.last_error && (
+                <p className="font-medium text-rose-600">上次错误：{storageStatus.last_error}</p>
+              )}
+              {storageError && (
+                <p className="text-rose-600">状态刷新失败：{storageError}</p>
+              )}
+            </div>
+          </div>
+        ) : null}
       </section>
     </div>
   );

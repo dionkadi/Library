@@ -227,6 +227,8 @@ export function ReaderPage({
   const [selection, setSelection] = useState<ReaderSelectionEvent | null>(null);
   const [syncNotice, setSyncNotice] = useState<{ message: string; anchor: Anchor } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadStage, setLoadStage] = useState<'loading' | 'restoring'>('loading');
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [readerReady, setReaderReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localShelfStatus, setLocalShelfStatus] = useState<LocalUserBook['shelf_status'] | null>(null);
@@ -520,10 +522,12 @@ export function ReaderPage({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setReaderReady(false);
     async function boot() {
       if (!bookId || !mountRef.current) return;
       setLoading(true);
+      setLoadStage('loading');
       setError(null);
       setSearchOpen(false);
       setFootnote(null);
@@ -566,7 +570,10 @@ export function ReaderPage({
         const isNoteDeepLink = Boolean(resolvedTarget.highlightNoteId);
         progressSuppressionRef.current = createProgressSuppressionState(isNoteDeepLink);
 
-        const source = await loadBookSource(bookId, format);
+        const source = await loadBookSource(bookId, format, undefined, {
+          onStatus: setLoadStage,
+          signal: controller.signal,
+        });
         if (cancelled || !mountRef.current) return;
 
         let adapter: ReaderEngine;
@@ -828,6 +835,7 @@ export function ReaderPage({
 
     return () => {
       cancelled = true;
+      controller.abort();
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
@@ -852,7 +860,7 @@ export function ReaderPage({
       engineRef.current?.destroy();
       engineRef.current = null;
     };
-  }, [bookId, noteIdParam, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown, resumeProgressTracking]);
+  }, [bookId, noteIdParam, reloadNonce, syncEngine, runSync, triggerPageTurn, handleReaderKeyDown, resumeProgressTracking]);
 
   // Observe remote-device progress pulled into IndexedDB while reading, and only
   // show the banner if the other device's position differs from our own.
@@ -1379,7 +1387,11 @@ export function ReaderPage({
             style={{ backgroundColor: theme.bg }}
           >
             <Loader2 className="h-5 w-5 animate-spin text-[#A64B2A]" />
-            <span>正在打开电子书…</span>
+            <span>
+              {loadStage === 'restoring'
+                ? '正在从 Google Drive 取回电子书，请稍候…'
+                : '正在打开电子书…'}
+            </span>
           </div>
         )}
         {error && (
@@ -1388,12 +1400,24 @@ export function ReaderPage({
             style={{ backgroundColor: theme.bg }}
           >
             <p className="text-sm font-medium text-rose-500">{error}</p>
-            <Link
-              to="/"
-              className="pressable rounded-xl bg-[#1C1917] px-4 py-2 text-xs font-medium text-white"
-            >
-              返回书架
-            </Link>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setReloadNonce((n) => n + 1);
+                }}
+                className="pressable rounded-xl bg-[#A64B2A] px-4 py-2 text-xs font-medium text-white hover:bg-[#8F3E21]"
+              >
+                重试
+              </button>
+              <Link
+                to="/"
+                className="pressable rounded-xl bg-[#1C1917] px-4 py-2 text-xs font-medium text-white"
+              >
+                返回书架
+              </Link>
+            </div>
           </div>
         )}
 

@@ -17,6 +17,7 @@ import {
   List,
   Plus,
   Pencil,
+  Cloud,
 } from 'lucide-react';
 import { v7 as uuidv7 } from 'uuid';
 import {
@@ -98,10 +99,12 @@ function formatAuthors(authorsJson: string): string {
   }
 }
 
-function BookCoverImpl({ book }: { book: LocalUserBook }) {
+function BookCoverImpl({ book, isCached }: { book: LocalUserBook; isCached?: boolean }) {
   const coverKey = book.parse_status === 'ready' && book.cover_key ? book.cover_key : null;
   const [coverUrl, setCoverUrl] = useState<string | null>(() => peekCoverUrl(book.book_id, coverKey));
   const title = book.custom_title || book.title;
+  const showColdBadge =
+    book.storage_tier === 'cold' && !isCached && book.parse_status === 'ready';
 
   useEffect(() => {
     if (!coverKey) {
@@ -144,7 +147,9 @@ function BookCoverImpl({ book }: { book: LocalUserBook }) {
           style={{ backgroundColor: palette.bg, color: palette.text }}
         >
           <span
-            className="text-[10px] font-semibold uppercase tracking-[0.14em] opacity-75"
+            className={`text-[10px] font-semibold uppercase tracking-[0.14em] opacity-75 ${
+              showColdBadge ? 'pl-5' : ''
+            }`}
             style={{ color: palette.accent }}
           >
             {book.format}
@@ -157,6 +162,18 @@ function BookCoverImpl({ book }: { book: LocalUserBook }) {
             style={{ backgroundColor: palette.accent }}
           />
         </div>
+      )}
+
+      {/* Cold-tier archive badge when book is offloaded to Google Drive and not cached locally */}
+      {showColdBadge && (
+        <span
+          data-testid="cold-tier-badge"
+          title="已归档至 Google Drive，打开时自动取回"
+          aria-label="已归档至 Google Drive"
+          className="absolute left-2 top-2 inline-flex h-5 w-5 items-center justify-center rounded bg-black/55 text-white/95 backdrop-blur-xs"
+        >
+          <Cloud className="h-3 w-3" />
+        </span>
       )}
 
       {/* Format badge when cover image is present */}
@@ -182,17 +199,22 @@ function BookCoverImpl({ book }: { book: LocalUserBook }) {
   );
 }
 
-function bookCoverPropsEqual(prev: { book: LocalUserBook }, next: { book: LocalUserBook }) {
+function bookCoverPropsEqual(
+  prev: { book: LocalUserBook; isCached?: boolean },
+  next: { book: LocalUserBook; isCached?: boolean },
+) {
   const a = prev.book;
   const b = next.book;
   return (
     a.book_id === b.book_id &&
     a.cover_key === b.cover_key &&
     a.parse_status === b.parse_status &&
+    a.storage_tier === b.storage_tier &&
     a.format === b.format &&
     a.progress_percent === b.progress_percent &&
     a.custom_title === b.custom_title &&
-    a.title === b.title
+    a.title === b.title &&
+    Boolean(prev.isCached) === Boolean(next.isCached)
   );
 }
 
@@ -229,6 +251,10 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
   const [showUpload, setShowUpload] = useState(false);
   const [detailBookId, setDetailBookId] = useState<string | null>(null);
 
+  const cachedBookIds = useMemo(
+    () => new Set((liveCached ?? []).map((c) => c.bookId)),
+    [liveCached],
+  );
   const pinnedSet = useMemo(
     () => new Set((liveCached ?? []).filter((c) => c.pinned).map((c) => c.bookId)),
     [liveCached],
@@ -593,7 +619,10 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
               aria-label={`继续阅读《${continueBook.custom_title || continueBook.title}》`}
               className="mx-auto w-28 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E6B89C] sm:mx-0 sm:w-32"
             >
-              <BookCover book={continueBook} />
+              <BookCover
+                book={continueBook}
+                isCached={cachedBookIds.has(continueBook.book_id)}
+              />
             </Link>
             <div className="min-w-0 flex-1">
               <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#E6B89C]">
@@ -943,7 +972,7 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
                   to={`/read/${book.book_id}`}
                   className="flex flex-1 flex-col focus:outline-none"
                 >
-                  <BookCover book={book} />
+                  <BookCover book={book} isCached={cachedBookIds.has(book.book_id)} />
                   <h3 className="mt-2.5 line-clamp-2 text-[13px] font-semibold leading-snug text-[#1C1917] group-hover:text-[#A64B2A]">
                     {book.custom_title || book.title}
                   </h3>
@@ -1041,7 +1070,7 @@ export function BookshelfPage({ onSync, isAdmin }: { onSync?: () => void; isAdmi
                     aria-label={`阅读《${book.custom_title || book.title}》`}
                     className="w-11 shrink-0 focus:outline-none sm:w-12"
                   >
-                    <BookCover book={book} />
+                    <BookCover book={book} isCached={cachedBookIds.has(book.book_id)} />
                   </Link>
                   <div className="min-w-0 flex-1">
                     <Link to={`/read/${book.book_id}`} className="block focus:outline-none">
