@@ -1,6 +1,8 @@
 use crate::api::middleware::extract_bearer_user;
 use crate::error::AppError;
-use crate::library::service::{LibraryService, UploadInitInput};
+use crate::library::service::{
+    FileUrlOutcome, LibraryService, StorageStatusResponse, StreamOutcome, UploadInitInput,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -40,6 +42,30 @@ struct UpdateBookReq {
     shared_authors_json: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct FileAccessQuery {
+    poll: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct RestoringBody {
+    status: &'static str,
+    retry_after_ms: u64,
+}
+
+fn restoring_response(retry_after_ms: u64) -> Response {
+    let retry_after_secs = retry_after_ms.div_ceil(1000).max(1);
+    (
+        StatusCode::ACCEPTED,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(RestoringBody {
+            status: "restoring",
+            retry_after_ms,
+        }),
+    )
+        .into_response()
+}
+
 pub fn library_router(state: Arc<LibraryApiState>) -> Router {
     Router::new()
         .route("/api/books/upload-init", post(handle_upload_init))
@@ -50,6 +76,11 @@ pub fn library_router(state: Arc<LibraryApiState>) -> Router {
         .route("/api/books/{book_id}/retry-parse", post(handle_retry_parse))
         .route("/api/books/{book_id}", delete(handle_delete_book).patch(handle_update_book))
         .route("/api/search", get(handle_search))
+        .route("/api/admin/storage/status", get(handle_admin_storage_status))
+        .route(
+            "/api/admin/storage/maintenance",
+            post(handle_admin_storage_maintenance),
+        )
         .with_state(state)
 }
 
@@ -98,22 +129,35 @@ async fn handle_file_url(
     State(st): State<Arc<LibraryApiState>>,
     headers: HeaderMap,
     Path(book_id): Path<String>,
-) -> Result<Json<crate::storage::PresignedUrl>, AppError> {
+    Query(params): Query<FileAccessQuery>,
+) -> Result<Response, AppError> {
     let user = extract_bearer_user(&headers, &st.jwt_secret)?;
-    Ok(Json(st.library.get_file_url(&user.user_id, &book_id).await?))
+    let poll = params.poll.unwrap_or(0) == 1;
+    match st.library.get_file_url(&user.user_id, &book_id, poll).await? {
+        FileUrlOutcome::Ready(presigned) => Ok((StatusCode::OK, Json(presigned)).into_response()),
+        FileUrlOutcome::Restoring { retry_after_ms } => Ok(restoring_response(retry_after_ms)),
+    }
 }
 
 async fn handle_stream_file(
     State(st): State<Arc<LibraryApiState>>,
     headers: HeaderMap,
     Path(book_id): Path<String>,
+    Query(params): Query<FileAccessQuery>,
 ) -> Result<Response, AppError> {
     let user = extract_bearer_user(&headers, &st.jwt_secret)?;
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let (content_type, streamed) = st
+    let poll = params.poll.unwrap_or(0) == 1;
+    let (content_type, streamed) = match st
         .library
-        .stream_book_file(&user.user_id, &book_id, range)
-        .await?;
+        .stream_book_file(&user.user_id, &book_id, range, poll)
+        .await?
+    {
+        StreamOutcome::Ready(ct, obj) => (ct, obj),
+        StreamOutcome::Restoring { retry_after_ms } => {
+            return Ok(restoring_response(retry_after_ms));
+        }
+    };
 
     let mut resp = Response::builder()
         .status(streamed.status)
@@ -179,4 +223,27 @@ async fn handle_search(
     let user = extract_bearer_user(&headers, &st.jwt_secret)?;
     let scope = params.scope.as_deref().unwrap_or("all");
     Ok(Json(st.library.search_fts(&user.user_id, &params.q, scope).await?))
+}
+
+async fn handle_admin_storage_status(
+    State(st): State<Arc<LibraryApiState>>,
+    headers: HeaderMap,
+) -> Result<Json<StorageStatusResponse>, AppError> {
+    let user = extract_bearer_user(&headers, &st.jwt_secret)?;
+    if user.role != "admin" {
+        return Err(AppError::Forbidden("admin role required".into()));
+    }
+    Ok(Json(st.library.get_storage_status().await?))
+}
+
+async fn handle_admin_storage_maintenance(
+    State(st): State<Arc<LibraryApiState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AppError> {
+    let user = extract_bearer_user(&headers, &st.jwt_secret)?;
+    if user.role != "admin" {
+        return Err(AppError::Forbidden("admin role required".into()));
+    }
+    st.library.trigger_maintenance()?;
+    Ok(StatusCode::ACCEPTED)
 }

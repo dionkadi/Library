@@ -1,13 +1,16 @@
 use crate::db::{bump_book_sync_versions, new_id, now_ms, DbPools};
 use crate::error::AppError;
-use crate::jobs::JobRunner;
+use crate::jobs::{JobRunner, MaintenanceReport};
 use crate::storage::{PresignedUrl, Storage, StreamedObject};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const ALLOWED_SHELF_STATUSES: [&str; 4] = ["unread", "reading", "finished", "archived"];
+pub const RESTORE_RETRY_AFTER_MS: u64 = 2000;
+const LAST_ACCESSED_THROTTLE_MS: i64 = 3_600_000;
 
 fn validate_shelf_status(status: &str) -> Result<(), AppError> {
     if ALLOWED_SHELF_STATUSES.contains(&status) {
@@ -24,6 +27,43 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+struct InFlightRestoreGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    file_id: String,
+}
+impl Drop for InFlightRestoreGuard {
+    fn drop(&mut self) {
+        let mut set = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.file_id);
+    }
+}
+
+pub enum FileUrlOutcome {
+    Ready(PresignedUrl),
+    Restoring { retry_after_ms: u64 },
+}
+
+pub enum StreamOutcome {
+    Ready(&'static str, StreamedObject),
+    Restoring { retry_after_ms: u64 },
+}
+
+#[derive(Debug, Serialize)]
+pub struct StorageStatusResponse {
+    pub storage_backend: String,
+    pub archive_backend: String,
+    pub cold_evict_after_days: u64,
+    pub local_book_count: i64,
+    pub cold_book_count: i64,
+    pub restoring_book_count: i64,
+    pub unbacked_book_count: i64,
+    pub local_bytes: i64,
+    pub maintenance_running: bool,
+    pub last_run_at: Option<i64>,
+    pub last_report: Option<MaintenanceReport>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +114,10 @@ pub struct LibraryService {
     jobs: Arc<JobRunner>,
     max_epub_bytes: u64,
     max_pdf_bytes: u64,
+    in_flight_restores: Arc<Mutex<HashSet<String>>>,
+    storage_backend_name: String,
+    archive_backend_name: String,
+    cold_evict_after_days: u64,
 }
 
 impl LibraryService {
@@ -90,7 +134,23 @@ impl LibraryService {
             jobs,
             max_epub_bytes,
             max_pdf_bytes,
+            in_flight_restores: Arc::new(Mutex::new(HashSet::new())),
+            storage_backend_name: "local".into(),
+            archive_backend_name: "none".into(),
+            cold_evict_after_days: 14,
         }
+    }
+
+    pub fn with_storage_info(
+        mut self,
+        storage_backend: impl Into<String>,
+        archive_backend: impl Into<String>,
+        cold_evict_after_days: u64,
+    ) -> Self {
+        self.storage_backend_name = storage_backend.into();
+        self.archive_backend_name = archive_backend.into();
+        self.cold_evict_after_days = cold_evict_after_days;
+        self
     }
 
     async fn next_sync_version(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, user_id: &str) -> Result<i64, AppError> {
@@ -368,9 +428,119 @@ impl LibraryService {
         Ok(book_id)
     }
 
-    pub async fn get_file_url(&self, user_id: &str, book_id: &str) -> Result<PresignedUrl, AppError> {
-        let storage_key: String = sqlx::query_scalar(
-            "SELECT bf.storage_key FROM user_books ub
+    async fn ensure_local_or_restore(
+        &self,
+        file_id: &str,
+        storage_key: &str,
+        storage_tier: &str,
+        backed_up_at: Option<i64>,
+        restore_error: Option<String>,
+        poll: bool,
+    ) -> Result<bool, AppError> {
+        let effective_tier = if storage_tier == "local" {
+            if self.storage.head(storage_key).await?.is_none() {
+                if backed_up_at.is_some() && self.jobs.has_archive() {
+                    "cold"
+                } else {
+                    return Err(AppError::NotFound("book file not found in storage".into()));
+                }
+            } else {
+                "local"
+            }
+        } else {
+            storage_tier
+        };
+
+        if effective_tier == "local" {
+            return Ok(true);
+        }
+
+        if !self.jobs.has_archive() {
+            return Err(AppError::ServiceUnavailable(
+                "云端归档未配置，无法取回已归档文件".into(),
+            ));
+        }
+
+        // Single check-and-insert under one lock avoids TOCTOU between checking
+        // in-flight state for ?poll=1 and starting a new restore task.
+        let inserted = {
+            let mut set = self
+                .in_flight_restores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if set.contains(file_id) {
+                false
+            } else {
+                if poll && effective_tier == "cold" {
+                    if let Some(err) = restore_error {
+                        return Err(AppError::ServiceUnavailable(err));
+                    }
+                }
+                set.insert(file_id.to_string())
+            }
+        };
+
+        if inserted {
+            let guard = InFlightRestoreGuard {
+                in_flight: self.in_flight_restores.clone(),
+                file_id: file_id.to_string(),
+            };
+            let now = now_ms();
+            // Transition DB to 'restoring' before returning 202 so an immediate
+            // ?poll=1 never observes stale 'cold' + restore_error.
+            sqlx::query(
+                "UPDATE book_files
+                 SET storage_tier = 'restoring', restore_error = NULL, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(file_id)
+            .execute(&self.pools.write)
+            .await?;
+
+            let jobs = self.jobs.clone();
+            let fid = file_id.to_string();
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = jobs.restore_book_file(&fid).await {
+                    tracing::warn!(file_id = %fid, error = %e, "on-demand cold book restore failed");
+                }
+            });
+        }
+
+        Ok(false)
+    }
+
+    async fn touch_last_accessed(&self, file_id: &str, last_accessed_at: i64) {
+        let now = now_ms();
+        if now - last_accessed_at > LAST_ACCESSED_THROTTLE_MS {
+            if let Err(e) = sqlx::query("UPDATE book_files SET last_accessed_at = ?1 WHERE id = ?2")
+                .bind(now)
+                .bind(file_id)
+                .execute(&self.pools.write)
+                .await
+            {
+                tracing::warn!(error = %e, file_id, "failed to update last_accessed_at");
+            }
+        }
+    }
+
+    pub async fn get_file_url(
+        &self,
+        user_id: &str,
+        book_id: &str,
+        poll: bool,
+    ) -> Result<FileUrlOutcome, AppError> {
+        let (file_id, storage_key, storage_tier, backed_up_at, restore_error, last_accessed_at): (
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT bf.id, bf.storage_key, bf.storage_tier, bf.backed_up_at, bf.restore_error, bf.last_accessed_at
+             FROM user_books ub
              JOIN books b ON b.id = ub.book_id
              JOIN book_files bf ON bf.id = b.file_id
              WHERE ub.user_id = ?1 AND ub.book_id = ?2 AND ub.deleted_at IS NULL",
@@ -381,9 +551,28 @@ impl LibraryService {
         .await?
         .ok_or_else(|| AppError::NotFound("book not in user library".into()))?;
 
-        self.storage
+        if !self
+            .ensure_local_or_restore(
+                &file_id,
+                &storage_key,
+                &storage_tier,
+                backed_up_at,
+                restore_error,
+                poll,
+            )
+            .await?
+        {
+            return Ok(FileUrlOutcome::Restoring {
+                retry_after_ms: RESTORE_RETRY_AFTER_MS,
+            });
+        }
+
+        let presigned = self
+            .storage
             .presign_get(&storage_key, Duration::from_secs(900), None)
-            .await
+            .await?;
+        self.touch_last_accessed(&file_id, last_accessed_at).await;
+        Ok(FileUrlOutcome::Ready(presigned))
     }
 
     pub async fn stream_book_file(
@@ -391,9 +580,19 @@ impl LibraryService {
         user_id: &str,
         book_id: &str,
         range: Option<&str>,
-    ) -> Result<(&'static str, StreamedObject), AppError> {
-        let (storage_key, format): (String, String) = sqlx::query_as(
-            "SELECT bf.storage_key, bf.format FROM user_books ub
+        poll: bool,
+    ) -> Result<StreamOutcome, AppError> {
+        let (
+            file_id,
+            storage_key,
+            format,
+            storage_tier,
+            backed_up_at,
+            restore_error,
+            last_accessed_at,
+        ): (String, String, String, String, Option<i64>, Option<String>, i64) = sqlx::query_as(
+            "SELECT bf.id, bf.storage_key, bf.format, bf.storage_tier, bf.backed_up_at, bf.restore_error, bf.last_accessed_at
+             FROM user_books ub
              JOIN books b ON b.id = ub.book_id
              JOIN book_files bf ON bf.id = b.file_id
              WHERE ub.user_id = ?1 AND ub.book_id = ?2 AND ub.deleted_at IS NULL",
@@ -404,13 +603,71 @@ impl LibraryService {
         .await?
         .ok_or_else(|| AppError::NotFound("book not in user library".into()))?;
 
+        if !self
+            .ensure_local_or_restore(
+                &file_id,
+                &storage_key,
+                &storage_tier,
+                backed_up_at,
+                restore_error,
+                poll,
+            )
+            .await?
+        {
+            return Ok(StreamOutcome::Restoring {
+                retry_after_ms: RESTORE_RETRY_AFTER_MS,
+            });
+        }
+
         let content_type = if format == "pdf" {
             "application/pdf"
         } else {
             "application/epub+zip"
         };
         let streamed = self.storage.open_stream(&storage_key, range).await?;
-        Ok((content_type, streamed))
+        self.touch_last_accessed(&file_id, last_accessed_at).await;
+        Ok(StreamOutcome::Ready(content_type, streamed))
+    }
+
+    pub async fn get_storage_status(&self) -> Result<StorageStatusResponse, AppError> {
+        let (
+            local_book_count,
+            cold_book_count,
+            restoring_book_count,
+            unbacked_book_count,
+            local_bytes,
+        ): (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                 COALESCE(SUM(CASE WHEN storage_tier = 'local' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN storage_tier = 'cold' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN storage_tier = 'restoring' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN backed_up_at IS NULL THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN storage_tier = 'local' THEN size_bytes ELSE 0 END), 0)
+             FROM book_files
+             WHERE parse_status = 'ready'",
+        )
+        .fetch_one(&self.pools.read)
+        .await?;
+
+        let snap = self.jobs.maintenance_snapshot();
+        Ok(StorageStatusResponse {
+            storage_backend: self.storage_backend_name.clone(),
+            archive_backend: self.archive_backend_name.clone(),
+            cold_evict_after_days: self.cold_evict_after_days,
+            local_book_count,
+            cold_book_count,
+            restoring_book_count,
+            unbacked_book_count,
+            local_bytes,
+            maintenance_running: snap.running,
+            last_run_at: snap.last_run_at,
+            last_report: snap.last_report,
+            last_error: snap.last_error,
+        })
+    }
+
+    pub fn trigger_maintenance(&self) -> Result<(), AppError> {
+        self.jobs.clone().trigger_maintenance_async()
     }
 
     pub async fn get_cover_bytes(&self, user_id: &str, book_id: &str) -> Result<Vec<u8>, AppError> {

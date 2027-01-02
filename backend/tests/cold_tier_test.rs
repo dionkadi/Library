@@ -1,12 +1,19 @@
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
 use flate2::read::GzDecoder;
+use http_body_util::BodyExt;
+use personal_library::api::library::{library_router, LibraryApiState};
+use personal_library::auth::jwt::sign_access_token;
 use personal_library::db::{new_id, now_ms, DbPools};
 use personal_library::error::AppError;
 use personal_library::jobs::{JobRunner, MaintenanceReport};
+use personal_library::library::service::LibraryService;
 use personal_library::storage::archive::{remote_book_path, ArchiveBackend};
 use personal_library::storage::local::LocalDiskStorage;
 use personal_library::storage::Storage;
 use personal_library::sync::service::SyncService;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -14,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
+use tower::ServiceExt;
 use zip::write::SimpleFileOptions;
 
 #[derive(Default)]
@@ -34,6 +42,9 @@ struct MockArchive {
     gate_entered: Option<Arc<Notify>>,
     gate_release: Option<Arc<Notify>>,
     gate_once: Arc<AtomicBool>,
+    download_gate_entered: Option<Arc<Notify>>,
+    download_gate_release: Option<Arc<Notify>>,
+    download_gate_once: Arc<AtomicBool>,
 }
 
 impl MockArchive {
@@ -48,6 +59,18 @@ impl MockArchive {
             gate_entered: Some(entered.clone()),
             gate_release: Some(release.clone()),
             gate_once: Arc::new(AtomicBool::new(true)),
+            ..Self::default()
+        };
+        (archive, entered, release)
+    }
+
+    fn with_download_gate() -> (Self, Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let archive = Self {
+            download_gate_entered: Some(entered.clone()),
+            download_gate_release: Some(release.clone()),
+            download_gate_once: Arc::new(AtomicBool::new(true)),
             ..Self::default()
         };
         (archive, entered, release)
@@ -135,6 +158,14 @@ impl ArchiveBackend for MockArchive {
 
     async fn download_file(&self, remote_path: &str, dest_path: &Path) -> Result<(), AppError> {
         self.download_count.fetch_add(1, Ordering::SeqCst);
+        if let (Some(entered), Some(release)) =
+            (&self.download_gate_entered, &self.download_gate_release)
+        {
+            if self.download_gate_once.swap(false, Ordering::SeqCst) {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
         if self.fail_download.load(Ordering::SeqCst) {
             return Err(AppError::Internal("mock download failure".into()));
         }
@@ -1196,4 +1227,575 @@ async fn restore_failure_does_not_clobber_local_tier() {
             .unwrap();
     assert_eq!(tier, "local");
     assert!(restore_err.is_none());
+}
+
+const TEST_JWT_SECRET: &str = "test-jwt-secret-at-least-32-chars-long";
+
+fn setup_http_app(
+    pools: DbPools,
+    dir: &Path,
+    archive: MockArchive,
+) -> (Arc<LocalDiskStorage>, Arc<JobRunner>, axum::Router) {
+    let (local, jobs) = setup_runner(pools.clone(), dir, archive);
+    let lib = Arc::new(
+        LibraryService::new(
+            pools,
+            local.clone(),
+            jobs.clone(),
+            200 * 1024 * 1024,
+            500 * 1024 * 1024,
+        )
+        .with_storage_info("local", "rclone", 14),
+    );
+    let app = library_router(Arc::new(LibraryApiState {
+        library: lib,
+        jwt_secret: TEST_JWT_SECRET.to_string(),
+    }));
+    (local, jobs, app)
+}
+
+async fn response_json(resp: axum::response::Response) -> Value {
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn cold_book_file_url_returns_202_singleflight_restores_and_poll_returns_200() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, entered, release) = MockArchive::with_download_gate();
+    let (local, _jobs, app) = setup_http_app(pools.clone(), dir.path(), archive.clone());
+
+    let user_id = seed_user(&pools, "grace").await;
+    let token = sign_access_token(&user_id, "member", TEST_JWT_SECRET).unwrap();
+    let epub = make_epub_bytes("Cold HTTP Book");
+    let storage_key = "books/aa/cold-http.epub";
+    archive.put(&remote_book_path(storage_key).unwrap(), epub.clone());
+
+    let old = now_ms() - 10 * 86_400_000;
+    let (file_id, book_id) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "Cold HTTP Book",
+        storage_key,
+        None,
+        epub.len() as i64,
+        "ready",
+        "cold",
+        Some(old),
+        None,
+        old,
+        old,
+    )
+    .await;
+    let book_id = book_id.unwrap();
+
+    let req1 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/books/{book_id}/file-url"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/books/{book_id}/file-url"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let (r1, r2) = tokio::join!(app.clone().oneshot(req1), app.clone().oneshot(req2));
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    assert_eq!(r2.status(), StatusCode::ACCEPTED);
+    assert_eq!(r1.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    assert_eq!(r2.headers().get(header::RETRY_AFTER).unwrap(), "2");
+
+    let j1 = response_json(r1).await;
+    let j2 = response_json(r2).await;
+    assert_eq!(j1["status"], "restoring");
+    assert_eq!(j1["retry_after_ms"], 2000);
+    assert_eq!(j2["status"], "restoring");
+    assert_eq!(j2["retry_after_ms"], 2000);
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("restore download should start");
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 1);
+
+    let tier_mid: String = sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+        .bind(&file_id)
+        .fetch_one(&pools.read)
+        .await
+        .unwrap();
+    assert_eq!(tier_mid, "restoring");
+
+    // Polling while in-flight keeps returning 202 without spawning another download
+    let poll_mid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url?poll=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_mid.status(), StatusCode::ACCEPTED);
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 1);
+
+    release.notify_one();
+
+    // Wait for background restore to finish and flip DB to local
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tier: String =
+                sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+                    .bind(&file_id)
+                    .fetch_one(&pools.read)
+                    .await
+                    .unwrap();
+            if tier == "local" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restore should complete and mark file local");
+
+    let poll_done = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url?poll=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_done.status(), StatusCode::OK);
+    let body = response_json(poll_done).await;
+    assert!(body["url"].as_str().is_some_and(|u| !u.is_empty()));
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(local.object_path(storage_key).unwrap()).unwrap(),
+        epub
+    );
+    let last_accessed: i64 =
+        sqlx::query_scalar("SELECT last_accessed_at FROM book_files WHERE id = ?1")
+            .bind(&file_id)
+            .fetch_one(&pools.read)
+            .await
+            .unwrap();
+    assert!(last_accessed > old);
+}
+
+#[tokio::test]
+async fn cold_book_restore_failure_returns_503_on_poll_and_allows_manual_retry() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = MockArchive::new();
+    archive.fail_download.store(true, Ordering::SeqCst);
+    let (local, _jobs, app) = setup_http_app(pools.clone(), dir.path(), archive.clone());
+
+    let user_id = seed_user(&pools, "heidi").await;
+    let token = sign_access_token(&user_id, "member", TEST_JWT_SECRET).unwrap();
+    let epub = make_epub_bytes("Flaky Restore Book");
+    let storage_key = "books/ab/flaky-restore.epub";
+    archive.put(&remote_book_path(storage_key).unwrap(), epub.clone());
+
+    let now = now_ms();
+    let (file_id, book_id) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "Flaky Restore Book",
+        storage_key,
+        None,
+        epub.len() as i64,
+        "ready",
+        "cold",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+    let book_id = book_id.unwrap();
+
+    // First request starts restore, which fails
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let err: Option<String> =
+                sqlx::query_scalar("SELECT restore_error FROM book_files WHERE id = ?1")
+                    .bind(&file_id)
+                    .fetch_one(&pools.read)
+                    .await
+                    .unwrap();
+            if err.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restore_error should be persisted");
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 1);
+
+    // Poll must surface 503 RESTORE_FAILED without triggering another download
+    let poll_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url?poll=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_body = response_json(poll_fail).await;
+    assert_eq!(err_body["code"], "RESTORE_FAILED");
+    assert!(err_body["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("mock download failure")));
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 1);
+
+    // Fresh non-poll request triggers manual retry and succeeds
+    archive.fail_download.store(false, Ordering::SeqCst);
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::ACCEPTED);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tier: String =
+                sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+                    .bind(&file_id)
+                    .fetch_one(&pools.read)
+                    .await
+                    .unwrap();
+            if tier == "local" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("manual retry should restore book to local");
+
+    let poll_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file-url?poll=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_ok.status(), StatusCode::OK);
+    assert_eq!(archive.download_count.load(Ordering::SeqCst), 2);
+    assert!(local.object_path(storage_key).unwrap().exists());
+}
+
+#[tokio::test]
+async fn missing_local_file_with_backup_self_heals_via_restore() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = MockArchive::new();
+    let (local, _jobs, app) = setup_http_app(pools.clone(), dir.path(), archive.clone());
+
+    let user_id = seed_user(&pools, "ivan").await;
+    let token = sign_access_token(&user_id, "member", TEST_JWT_SECRET).unwrap();
+    let epub = make_epub_bytes("Self Healing Book");
+    let storage_key = "books/ac/self-heal.epub";
+    // DB says 'local', backed_up_at IS NOT NULL, file deleted from local disk
+    archive.put(&remote_book_path(storage_key).unwrap(), epub.clone());
+
+    let now = now_ms();
+    let (file_id, book_id) = seed_book_file(
+        &pools,
+        Some(&user_id),
+        "Self Healing Book",
+        storage_key,
+        None,
+        epub.len() as i64,
+        "ready",
+        "local",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+    let book_id = book_id.unwrap();
+    assert!(!local.object_path(storage_key).unwrap().exists());
+
+    // Stream endpoint triggers restore with 202 + Retry-After: 2
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert_eq!(first.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    let body = response_json(first).await;
+    assert_eq!(body["status"], "restoring");
+    assert_eq!(body["retry_after_ms"], 2000);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if local.object_path(storage_key).unwrap().exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("self-healing restore should recreate local file");
+
+    let stream_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/books/{book_id}/file?poll=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_ok.status(), StatusCode::OK);
+    let streamed_bytes = stream_ok.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(streamed_bytes.as_ref(), epub.as_slice());
+
+    let tier: String = sqlx::query_scalar("SELECT storage_tier FROM book_files WHERE id = ?1")
+        .bind(&file_id)
+        .fetch_one(&pools.read)
+        .await
+        .unwrap();
+    assert_eq!(tier, "local");
+}
+
+#[tokio::test]
+async fn admin_storage_status_and_maintenance_endpoints_enforce_admin_role() {
+    let pools = DbPools::connect_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, entered, release) = MockArchive::with_gate();
+    let (_local, jobs, app) = setup_http_app(pools.clone(), dir.path(), archive);
+
+    let member_id = seed_user(&pools, "judy").await;
+    let admin_id = new_id();
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, password_hash, role, created_at, updated_at)
+         VALUES (?1, 'admin', 'admin@example.com', 'hash', 'admin', ?2, ?2)",
+    )
+    .bind(&admin_id)
+    .bind(now)
+    .execute(&pools.write)
+    .await
+    .unwrap();
+
+    let member_token = sign_access_token(&member_id, "member", TEST_JWT_SECRET).unwrap();
+    let admin_token = sign_access_token(&admin_id, "admin", TEST_JWT_SECRET).unwrap();
+
+    // Seed 1 local backed up (100 bytes), 1 local unbacked (250 bytes), 1 cold backed up (400 bytes), 1 restoring backed up (500 bytes)
+    seed_book_file(
+        &pools,
+        None,
+        "Local Backed",
+        "books/01/a.epub",
+        None,
+        100,
+        "ready",
+        "local",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+    seed_book_file(
+        &pools,
+        None,
+        "Local Unbacked",
+        "books/02/b.epub",
+        None,
+        250,
+        "ready",
+        "local",
+        None,
+        None,
+        now,
+        now,
+    )
+    .await;
+    seed_book_file(
+        &pools,
+        None,
+        "Cold Book",
+        "books/03/c.epub",
+        None,
+        400,
+        "ready",
+        "cold",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+    seed_book_file(
+        &pools,
+        None,
+        "Restoring Book",
+        "books/04/d.epub",
+        None,
+        500,
+        "ready",
+        "restoring",
+        Some(now),
+        None,
+        now,
+        now,
+    )
+    .await;
+
+    // Member is rejected on both endpoints
+    let member_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/admin/storage/status")
+                .header(header::AUTHORIZATION, format!("Bearer {member_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_status.status(), StatusCode::FORBIDDEN);
+
+    let member_maint = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/storage/maintenance")
+                .header(header::AUTHORIZATION, format!("Bearer {member_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_maint.status(), StatusCode::FORBIDDEN);
+
+    // Admin gets status JSON
+    let admin_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/admin/storage/status")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_status.status(), StatusCode::OK);
+    let body = response_json(admin_status).await;
+    assert_eq!(body["storage_backend"], "local");
+    assert_eq!(body["archive_backend"], "rclone");
+    assert_eq!(body["cold_evict_after_days"], 14);
+    assert_eq!(body["local_book_count"], 2);
+    assert_eq!(body["cold_book_count"], 1);
+    assert_eq!(body["restoring_book_count"], 1);
+    assert_eq!(body["unbacked_book_count"], 1);
+    assert_eq!(body["local_bytes"], 350);
+    assert_eq!(body["maintenance_running"], false);
+
+    // Admin triggers maintenance -> 202 Accepted; concurrent trigger -> 409 Conflict
+    let maint_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/storage/maintenance")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(maint_start.status(), StatusCode::ACCEPTED);
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("maintenance should enter prune gate");
+
+    let maint_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/storage/maintenance")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(maint_conflict.status(), StatusCode::CONFLICT);
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.maintenance_snapshot().running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("maintenance should finish");
 }

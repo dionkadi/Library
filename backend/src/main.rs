@@ -14,11 +14,11 @@ use personal_library::{
         sync::{sync_router, SyncApiState},
     },
     auth::service::AuthService,
-    config::Config,
+    config::{ArchiveBackendConfig, Config, StorageBackendConfig},
     db::DbPools,
     jobs::JobRunner,
     library::service::LibraryService,
-    storage::build_storage,
+    storage::{archive::build_archive, build_storage},
     sync::service::SyncService,
 };
 use std::sync::Arc;
@@ -45,8 +45,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::from_env()?;
     let pools = DbPools::connect(&cfg.database_path).await?;
     let storage_bundle = build_storage(&cfg.storage, cfg.upload_chunk_bytes)?;
+    let archive = build_archive(&cfg.archive);
+    let storage_backend_name = match cfg.storage {
+        StorageBackendConfig::Local { .. } => "local",
+        StorageBackendConfig::R2 { .. } => "r2",
+    };
+    let archive_backend_name = match cfg.archive {
+        ArchiveBackendConfig::None => "none",
+        ArchiveBackendConfig::Rclone { .. } => "rclone",
+    };
 
-    let jobs = Arc::new(JobRunner::new(pools.clone(), storage_bundle.storage.clone()));
+    let jobs = Arc::new(JobRunner::with_archive(
+        pools.clone(),
+        storage_bundle.storage.clone(),
+        storage_bundle.local.clone(),
+        archive,
+        cfg.backup_interval_hours,
+        cfg.cold_evict_after_days,
+    ));
     jobs.clone().spawn_background();
 
     let auth_service = Arc::new(AuthService::new(
@@ -61,13 +77,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         cookie_secure: cfg.cookie_secure,
     });
 
-    let library_service = Arc::new(LibraryService::new(
-        pools.clone(),
-        storage_bundle.storage.clone(),
-        jobs.clone(),
-        cfg.max_epub_bytes,
-        cfg.max_pdf_bytes,
-    ));
+    let library_service = Arc::new(
+        LibraryService::new(
+            pools.clone(),
+            storage_bundle.storage.clone(),
+            jobs.clone(),
+            cfg.max_epub_bytes,
+            cfg.max_pdf_bytes,
+        )
+        .with_storage_info(
+            storage_backend_name,
+            archive_backend_name,
+            cfg.cold_evict_after_days,
+        ),
+    );
     let library_state = Arc::new(LibraryApiState {
         library: library_service,
         jwt_secret: cfg.jwt_secret.clone(),
